@@ -439,15 +439,15 @@ def get_earnings_summary(
     
     earnings_sql = """
         SELECT 
-            DATE(b.created_at) as date,
+            DATE(b.completed_at) as date,
             COUNT(b.id) as bookings_count,
-            SUM(b.total_amount) as daily_earnings
+            SUM(b.base_amount) as daily_earnings
         FROM bookings b
         JOIN vehicles v ON b.vehicle_id = v.id
         WHERE v.owner_id = :owner_id 
-        AND b.status IN ('confirmed', 'completed')
-        AND b.created_at >= :start_date
-        GROUP BY DATE(b.created_at)
+        AND b.status = 'completed'
+        AND b.completed_at >= :start_date
+        GROUP BY DATE(b.completed_at)
         ORDER BY date DESC
     """
     
