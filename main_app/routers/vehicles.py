@@ -181,6 +181,141 @@ def search_available_vehicles(
             detail="Search failed"
         )
 
+def _free_windows(slot_start, slot_end, day_start, day_end, earliest, bookings, min_hours):
+    """Slot clipped to the day window, minus bookings. Returns [(start, end)] each at least min_hours long."""
+    lo = max(slot_start, day_start, earliest)
+    hi = min(slot_end, day_end)
+    if lo >= hi:
+        return []
+    windows = [(lo, hi)]
+    for b_start, b_end in bookings:
+        next_windows = []
+        for w_start, w_end in windows:
+            if b_end <= w_start or b_start >= w_end:
+                next_windows.append((w_start, w_end))
+                continue
+            if b_start > w_start:
+                next_windows.append((w_start, b_start))
+            if b_end < w_end:
+                next_windows.append((b_end, w_end))
+        windows = next_windows
+    need = timedelta(hours=max(1, min_hours or 1))
+    return [(a, b) for a, b in windows if b - a >= need]
+
+
+@router.get("/search/availability")
+def search_vehicle_availability(
+    lat: float,
+    lng: float,
+    date: str,
+    tz_offset_minutes: int = 330,
+    from_hour: int = 0,
+    to_hour: int = 24,
+    radius_km: float = 10,
+    db: Session = Depends(get_db)
+):
+    """Day-first search: vehicles with free time inside [from_hour, to_hour) of a local date.
+
+    `date` is YYYY-MM-DD in the renter's local time; `tz_offset_minutes` is minutes east of UTC
+    (India = 330). Each vehicle comes back with its free windows so the renter can pick exact times.
+    """
+    if not (-90 <= lat <= 90) or not (-180 <= lng <= 180):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid coordinates")
+    if not (0 <= from_hour < to_hour <= 24):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid time window")
+    try:
+        local_day = datetime.strptime(date, "%Y-%m-%d")
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid date. Use YYYY-MM-DD")
+
+    offset = timedelta(minutes=tz_offset_minutes)
+    day_start = (local_day + timedelta(hours=from_hour) - offset).replace(tzinfo=timezone.utc)
+    day_end = (local_day + timedelta(hours=to_hour) - offset).replace(tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
+    # Next whole hour, in the renter's local clock
+    earliest = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+    if day_end <= earliest:
+        return []
+
+    try:
+        point_wkt = f'SRID=4326;POINT({lng} {lat})'
+        vehicles = db.execute(text("""
+            SELECT v.id, v.owner_id, v.vehicle_type, v.brand, v.model,
+                   ST_AsText(v.location::geometry) as location, v.color, v.year,
+                   v.available, v.created_at, u.full_name as owner_name,
+                   ROUND(ST_Distance(v.location::geography, ST_GeogFromText(:point))::numeric, 0) as distance_meters,
+                   COALESCE((
+                       SELECT json_agg(json_build_object('id', vp.id, 'photo_url', vp.photo_url, 'is_primary', vp.is_primary))
+                       FROM vehicle_photos vp WHERE vp.vehicle_id = v.id
+                   ), '[]'::json) as photos
+            FROM vehicles v
+            JOIN users u ON v.owner_id = u.id
+            WHERE ST_DWithin(v.location::geography, ST_GeogFromText(:point), :radius)
+            AND v.available = true
+            AND v.deleted_at IS NULL
+            ORDER BY distance_meters
+            LIMIT 100
+        """), {"point": point_wkt, "radius": radius_km * 1000}).mappings().all()
+        if not vehicles:
+            return []
+        ids = [str(v["id"]) for v in vehicles]
+
+        slots = db.execute(text("""
+            SELECT id, vehicle_id, start_datetime, end_datetime, hourly_rate, daily_rate,
+                   min_rental_hours, max_rental_hours
+            FROM vehicle_availability_slots
+            WHERE vehicle_id::text = ANY(:ids) AND is_active = true
+            AND start_datetime < :day_end AND end_datetime > :day_start
+            ORDER BY start_datetime
+        """), {"ids": ids, "day_start": day_start, "day_end": day_end}).mappings().all()
+
+        booked = db.execute(text("""
+            SELECT vehicle_id, start_time, end_time FROM bookings
+            WHERE vehicle_id::text = ANY(:ids) AND status IN ('confirmed', 'active')
+            AND start_time < :day_end AND end_time > :day_start
+        """), {"ids": ids, "day_start": day_start, "day_end": day_end}).mappings().all()
+    except Exception as e:
+        log_error(logger, e, {"lat": lat, "lng": lng, "date": date}, "search_vehicle_availability")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Search failed")
+
+    def aware(d):
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+    bookings_by_vehicle = {}
+    for b in booked:
+        bookings_by_vehicle.setdefault(str(b["vehicle_id"]), []).append((aware(b["start_time"]), aware(b["end_time"])))
+
+    results = []
+    for v in vehicles:
+        vid = str(v["id"])
+        windows = []
+        for s in slots:
+            if str(s["vehicle_id"]) != vid:
+                continue
+            for w_start, w_end in _free_windows(
+                aware(s["start_datetime"]), aware(s["end_datetime"]), day_start, day_end, earliest,
+                bookings_by_vehicle.get(vid, []), s["min_rental_hours"],
+            ):
+                windows.append({
+                    "slot_id": str(s["id"]),
+                    "start": w_start.isoformat(),
+                    "end": w_end.isoformat(),
+                    "hourly_rate": float(s["hourly_rate"]),
+                    "daily_rate": float(s["daily_rate"]) if s["daily_rate"] is not None else None,
+                    "min_rental_hours": s["min_rental_hours"],
+                    "max_rental_hours": s["max_rental_hours"],
+                })
+        if not windows:
+            continue
+        windows.sort(key=lambda w: w["start"])
+        item = dict(v)
+        item["free_windows"] = windows
+        item["hourly_rate"] = min(w["hourly_rate"] for w in windows)
+        rates = [w["daily_rate"] for w in windows if w["daily_rate"] is not None]
+        item["daily_rate"] = min(rates) if rates else None
+        results.append(item)
+    return results
+
 @router.get("/nearby")
 def get_nearby_vehicles(
     lat: float, 
