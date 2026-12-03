@@ -11,6 +11,7 @@ from ..db import get_db
 from ..models import Booking, VehicleModel, VehicleAvailabilitySlot
 from ..schemas import BookingRequest, BookingResponse
 from ..auth import get_current_user
+from ..lifecycle import pickup_code
 from ..logging_config import get_logger, log_error
 from ..payment.models import Payment
 from ..payment.service import PaymentService, CashfreeError
@@ -342,8 +343,11 @@ def get_booking(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Booking not found"
         )
-    
-    return booking
+
+    response = BookingResponse.model_validate(booking)
+    if booking.status == 'confirmed' and booking.payment_status == 'paid':
+        response.pickup_code = pickup_code(booking.id)
+    return response
 
 @router.patch("/{booking_id}/cancel")
 def cancel_booking(

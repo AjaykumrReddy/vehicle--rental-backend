@@ -83,7 +83,13 @@ class Booking(Base):
     cancellation_reason = Column(Text, nullable=True)
     cancelled_at = Column(DateTime(timezone=True), nullable=True)
     confirmed_at = Column(DateTime(timezone=True), nullable=True)
-    
+
+    # Trip lifecycle
+    started_at = Column(DateTime(timezone=True), nullable=True)
+    completed_at = Column(DateTime(timezone=True), nullable=True)
+    deposit_status = Column(Text, nullable=False, server_default=text("'held'"))  # held, released, withheld, none
+    deposit_note = Column(Text, nullable=True)
+
     created_at = Column(DateTime(timezone=True), server_default=text('now()'))
     updated_at = Column(DateTime(timezone=True), server_default=text('now()'))
     

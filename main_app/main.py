@@ -6,9 +6,12 @@ from .payment import router as payment_router
 from .logging_config import setup_logging
 from .middleware import LoggingMiddleware
 from .error_middleware import ErrorAuditMiddleware
+from .db import engine
+from .lifecycle import apply_schema_upgrades
 
 # Initialize logging
 setup_logging()
+apply_schema_upgrades(engine)
 
 app = FastAPI(
     title="Redi Rental API",

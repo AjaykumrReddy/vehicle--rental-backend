@@ -263,6 +263,27 @@ class PaymentService:
         else:
             logger.info(f"Cashfree webhook: unhandled event type={event_type} for order_id={order_id}")
 
+    def refund_deposit(self, payment_id: UUID, amount: float, reason: str = None) -> Dict[str, Any]:
+        """Refund part of a payment (the security deposit) without cancelling the booking."""
+        payment = self.db.query(Payment).filter(Payment.id == payment_id).first()
+        if not payment or payment.status != "paid":
+            raise ValueError("Payment not found or not eligible for refund")
+        if payment.refund_amount:
+            raise ValueError("This payment has already been refunded")
+        if amount <= 0 or amount > float(payment.amount):
+            raise ValueError("Refund amount must be between 0 and the paid amount")
+        refund = self.cashfree.create_refund(
+            payment.cashfree_order_id,
+            refund_id=f"dep_{payment.id.hex}_{int(time.time())}",
+            amount=amount,
+            note=reason,
+        )
+        payment.refund_amount = Decimal(str(amount))
+        payment.refunded_at = datetime.now(timezone.utc)
+        payment.updated_at = datetime.now(timezone.utc)
+        self.db.commit()
+        return {"refund_id": refund.get("cf_refund_id") or refund.get("refund_id"), "amount": amount}
+
     def process_refund(self, payment_id: UUID, amount: float = None, reason: str = None) -> Dict[str, Any]:
         """Process refund for a payment"""
         payment = self.db.query(Payment).filter(Payment.id == payment_id).first()

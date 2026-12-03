@@ -132,9 +132,20 @@ class BookingResponse(BaseModel):
     dropoff_address: Optional[str]
     special_instructions: Optional[str]
     created_at: datetime
-    
+    started_at: Optional[datetime] = None
+    completed_at: Optional[datetime] = None
+    deposit_status: Optional[str] = None
+    pickup_code: Optional[str] = None  # only sent to the renter while the booking is confirmed
+
     class Config:
         from_attributes = True
+
+class TripCompleteRequest(BaseModel):
+    release_deposit: bool = True
+    note: Optional[str] = None
+
+class TripStartRequest(BaseModel):
+    pickup_code: str
 
 class OwnerDashboardStats(BaseModel):
     total_vehicles: int

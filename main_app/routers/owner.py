@@ -6,9 +6,13 @@ from datetime import datetime, timezone, timedelta
 from typing import List, Optional
 from ..db import get_db
 from ..models import VehicleModel, Booking, VehicleAvailabilitySlot, VehiclePhoto
-from ..schemas import OwnerDashboardStats, OwnerBookingResponse, BookingActionRequest
+from ..schemas import OwnerDashboardStats, OwnerBookingResponse, BookingActionRequest, TripStartRequest, TripCompleteRequest
 from ..auth import get_current_user
 from ..logging_config import get_logger, log_error
+from ..lifecycle import pickup_code, START_EARLY_MINUTES
+from ..payment.models import Payment
+from ..payment.service import PaymentService, CashfreeError
+import hmac
 
 logger = get_logger(__name__)
 
@@ -185,7 +189,8 @@ def get_active_bookings(
     bookings_sql = """
         SELECT 
             b.id, b.start_time, b.end_time, b.status, b.total_amount, b.created_at,
-            b.pickup_address, b.dropoff_address,
+            b.pickup_address, b.dropoff_address, b.payment_status, b.started_at,
+            b.security_deposit, b.deposit_status,
             v.vehicle_type, v.brand, v.model, v.license_plate,
             u.full_name as renter_name, u.phone_number as renter_phone
         FROM bookings b
@@ -216,10 +221,99 @@ def get_active_bookings(
             "total_amount": float(booking.total_amount),
             "pickup_address": booking.pickup_address,
             "dropoff_address": booking.dropoff_address,
+            "payment_status": (booking.payment_status or "").upper(),
+            "started_at": booking.started_at.isoformat() if booking.started_at else None,
+            "security_deposit": float(booking.security_deposit or 0),
+            "deposit_status": booking.deposit_status,
             "created_at": booking.created_at.isoformat()
         }
         for booking in bookings
     ]
+
+def _owner_booking(db: Session, booking_id: str, owner_id) -> Booking:
+    try:
+        booking_uuid = UUID(booking_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid booking ID format")
+    booking = db.query(Booking).join(VehicleModel).filter(
+        Booking.id == booking_uuid,
+        VehicleModel.owner_id == owner_id,
+    ).first()
+    if not booking:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Booking not found")
+    return booking
+
+
+@router.patch("/bookings/{booking_id}/start")
+def start_trip(
+    booking_id: str,
+    body: TripStartRequest,
+    current_user_data: dict = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Owner hands the vehicle over: confirmed + paid booking, renter's pickup code, within the booked window."""
+    booking = _owner_booking(db, booking_id, current_user_data["user_id"])
+    if booking.status != 'confirmed' or booking.payment_status != 'paid':
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only paid, confirmed bookings can be started")
+    now = datetime.now(timezone.utc)
+    if now < booking.start_time - timedelta(minutes=START_EARLY_MINUTES):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="It is too early to start this trip. You can start it up to an hour before pickup.")
+    if now >= booking.end_time:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This booking's time has already ended")
+    if not hmac.compare_digest(body.pickup_code.strip(), pickup_code(booking.id)):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That pickup code is not correct. Ask the renter to check the code in their booking.")
+
+    booking.status = 'active'
+    booking.started_at = now
+    db.commit()
+    logger.info("Trip started", extra={"booking_id": str(booking.id), "owner_id": current_user_data["user_id"]})
+    return {"message": "Trip started", "status": "ACTIVE", "started_at": now.isoformat()}
+
+
+@router.patch("/bookings/{booking_id}/complete")
+def complete_trip(
+    booking_id: str,
+    body: TripCompleteRequest,
+    current_user_data: dict = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Owner gets the vehicle back: finish the trip and release (or withhold, with a reason) the security deposit."""
+    booking = _owner_booking(db, booking_id, current_user_data["user_id"])
+    if booking.status != 'active':
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only trips in progress can be completed")
+
+    note = (body.note or "").strip()
+    deposit = float(booking.security_deposit or 0)
+    now = datetime.now(timezone.utc)
+
+    if deposit <= 0:
+        deposit_status = 'none'
+    elif body.release_deposit:
+        payment = db.query(Payment).filter(Payment.booking_id == booking.id, Payment.status == 'paid').first()
+        if not payment:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No paid payment found for this booking, so the deposit cannot be refunded")
+        try:
+            PaymentService(db).refund_deposit(payment.id, deposit, "Security deposit released")
+        except (CashfreeError, ValueError) as e:
+            db.rollback()
+            log_error(logger, e, {"booking_id": str(booking.id)}, "deposit_release_error")
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="The deposit refund could not be processed, so the trip was not completed. Please try again.")
+        deposit_status = 'released'
+    else:
+        if len(note) < 5:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Explain why you are keeping the deposit (at least 5 characters)")
+        deposit_status = 'withheld'
+
+    booking.status = 'completed'
+    booking.completed_at = now
+    booking.deposit_status = deposit_status
+    booking.deposit_note = note or None
+    db.commit()
+
+    late_minutes = max(0, int((now - booking.end_time).total_seconds() // 60))
+    logger.info("Trip completed", extra={"booking_id": str(booking.id), "deposit_status": deposit_status, "late_minutes": late_minutes})
+    return {"message": "Trip completed", "status": "COMPLETED", "deposit_status": deposit_status, "late_minutes": late_minutes}
+
 
 @router.get("/vehicles")
 def get_owner_vehicles(
