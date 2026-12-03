@@ -9,7 +9,9 @@ from .logging_config import get_logger, log_error
 load_dotenv()
 logger = get_logger(__name__)
 
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://postgres:Ajay.kumar0518@db.suczkghtbhntlhclrcmv.supabase.co:5432/postgres")
+DATABASE_URL = os.getenv("DATABASE_URL")
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL environment variable is not set")
 
 engine = create_engine(DATABASE_URL)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)

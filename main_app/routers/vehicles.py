@@ -6,7 +6,7 @@ from geoalchemy2.elements import WKTElement
 from geoalchemy2.functions import ST_X, ST_Y
 from uuid import UUID
 from typing import List
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import uuid
 from supabase import create_client, Client
 import os
@@ -15,6 +15,11 @@ from ..models import VehicleModel, VehiclePhoto, VehiclePricing, VehicleAvailabi
 from ..schemas import Vehicle, VehicleResponse, SetAvailabilityRequest, AvailabilitySlotResponse
 from ..auth import get_current_user
 from ..logging_config import get_logger, log_api_request, log_api_response, log_database_operation, log_business_event, log_error
+
+PUBLIC_PHOTO_BUCKET = "vehicle-photos"            # blurred photos only (public)
+PRIVATE_PHOTO_BUCKET = "vehicle-photos-private"   # unblurred originals (signed URLs only)
+ORIGINAL_URL_EXPIRY_SECONDS = 3600
+ORIGINAL_ACCESS_DAYS_AFTER_RENTAL = 30
 
 # Supabase client with service role key for server operations
 supabase_url = os.getenv("SUPABASE_URL")
@@ -351,27 +356,26 @@ def upload_vehicle_photos(
             
             # Upload blurred version (public)
             blurred_filename = f"vehicles/{vehicle_id}/blurred_{uuid.uuid4()}.{file_extension}"
-            supabase.storage.from_("vehicle-photos").upload(
+            supabase.storage.from_(PUBLIC_PHOTO_BUCKET).upload(
                 blurred_filename, 
                 blurred_content,
                 {"content-type": file.content_type}
             )
-            blurred_url = supabase.storage.from_("vehicle-photos").get_public_url(blurred_filename)
+            blurred_url = supabase.storage.from_(PUBLIC_PHOTO_BUCKET).get_public_url(blurred_filename)
             
-            # Upload original version (same bucket, different folder)
-            original_filename = f"vehicles/{vehicle_id}/original_{uuid.uuid4()}.{file_extension}"
-            supabase.storage.from_("vehicle-photos").upload(
-                original_filename,
+            # Upload original version to the PRIVATE bucket; only the object path is stored
+            original_path = f"vehicles/{vehicle_id}/original_{uuid.uuid4()}.{file_extension}"
+            supabase.storage.from_(PRIVATE_PHOTO_BUCKET).upload(
+                original_path,
                 file_content,
                 {"content-type": file.content_type}
             )
-            original_url = supabase.storage.from_("vehicle-photos").get_public_url(original_filename)
             
             # Save to database
             db_photo = VehiclePhoto(
                 vehicle_id=uuid_obj,
                 photo_url=blurred_url,
-                original_photo_url=original_url,
+                original_photo_url=original_path,
                 is_primary=(i == 0)
             )
             db.add(db_photo)
@@ -645,3 +649,50 @@ def get_vehicle_photos(vehicle_id: str, db: Session = Depends(get_db)):
 
     photos = db.query(VehiclePhoto).filter(VehiclePhoto.vehicle_id == uuid_obj).all()
     return photos
+
+@router.get("/photos/{photo_id}/original")
+def get_original_photo(
+    photo_id: str,
+    current_user_data: dict = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Return a short-lived signed URL for the unblurred original photo.
+    Allowed for the vehicle owner, and for renters with a confirmed/active booking
+    (or a completed one within the last 30 days)."""
+    try:
+        photo_uuid = UUID(photo_id)
+        user_uuid = UUID(str(current_user_data["user_id"]))
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid ID format")
+
+    photo = db.query(VehiclePhoto).filter(VehiclePhoto.id == photo_uuid).first()
+    if not photo:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Photo not found")
+
+    vehicle = db.query(VehicleModel).filter(VehicleModel.id == photo.vehicle_id).first()
+    allowed = bool(vehicle and vehicle.owner_id == user_uuid)
+
+    if not allowed:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=ORIGINAL_ACCESS_DAYS_AFTER_RENTAL)
+        allowed = db.query(Booking).filter(
+            Booking.vehicle_id == photo.vehicle_id,
+            Booking.renter_id == user_uuid,
+            (Booking.status.in_(["confirmed", "active"])) |
+            ((Booking.status == "completed") & (Booking.end_time >= cutoff))
+        ).first() is not None
+
+    if not allowed:
+        logger.warning("Denied original photo access", extra={"photo_id": photo_id, "user_id": str(user_uuid)})
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed to view the original photo")
+
+    try:
+        result = supabase.storage.from_(PRIVATE_PHOTO_BUCKET).create_signed_url(
+            photo.original_photo_url, ORIGINAL_URL_EXPIRY_SECONDS
+        )
+    except Exception as e:
+        log_error(logger, e, {"photo_id": photo_id}, "original_photo_sign_error")
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not generate photo URL")
+
+    url = result.get("signedURL") or result.get("signedUrl")
+    logger.info("Original photo accessed", extra={"photo_id": photo_id, "user_id": str(user_uuid)})
+    return {"url": url, "expires_in": ORIGINAL_URL_EXPIRY_SECONDS}

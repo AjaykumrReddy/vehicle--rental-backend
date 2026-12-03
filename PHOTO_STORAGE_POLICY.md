@@ -126,7 +126,7 @@ Terms of Service must include:
 
 ```
 GET /vehicles/{id}                    → Returns blurred photos
-GET /vehicle-photos/{id}/original     → Returns original (authorized only)
+GET /vehicles/photos/{id}/original   → Returns signed URL for original (authorized only)
 POST /vehicles/{id}/upload_photos     → Stores both versions
 ```
 
