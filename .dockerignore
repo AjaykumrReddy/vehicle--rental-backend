@@ -26,3 +26,6 @@ venv/
 docker-compose*.yml
 Dockerfile
 .dockerignore
+.env
+.expo
+logs/
