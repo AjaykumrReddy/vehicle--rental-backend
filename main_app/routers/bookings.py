@@ -3,7 +3,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy import text
 from uuid import UUID
-from datetime import datetime, timezone
+import math
+from datetime import datetime, timezone, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from typing import List
 from ..db import get_db
 from ..models import Booking, VehicleModel, VehicleAvailabilitySlot
@@ -16,6 +18,28 @@ from ..payment.service import PaymentService, CashfreeError
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/bookings", tags=["bookings"])
+
+SECURITY_DEPOSIT = Decimal("50")
+PLATFORM_FEE_PERCENT = Decimal("10")
+
+
+def calculate_price(slot: VehicleAvailabilitySlot, start: datetime, end: datetime) -> dict:
+    """Server-side price: the cheaper of hourly and daily pricing, plus deposit and platform fee.
+    Mirrors the app's price breakdown; the client's amounts are never trusted."""
+    hours = max(1, math.ceil((end - start).total_seconds() / 3600))
+    full_days, remaining = divmod(hours, 24)
+    hourly = Decimal(str(slot.hourly_rate))
+
+    base = hourly * hours
+    if slot.daily_rate is not None:
+        daily = Decimal(str(slot.daily_rate))
+        daily_cost = full_days * daily + remaining * hourly if full_days > 0 else daily
+        base = min(base, daily_cost)
+
+    fee = (base * PLATFORM_FEE_PERCENT / 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    total = base + SECURITY_DEPOSIT + fee
+    return {"hours": hours, "base_amount": base, "security_deposit": SECURITY_DEPOSIT,
+            "platform_fee": fee, "total_amount": total}
 
 @router.post("/", response_model=BookingResponse)
 def create_booking(
@@ -78,7 +102,22 @@ def create_booking(
             detail="Vehicle is already booked for this time period"
         )
     
-    # Validate availability slot if provided
+    # Basic time validation
+    start_time, end_time = booking_data.start_time, booking_data.end_time
+    if start_time.tzinfo is None:
+        start_time = start_time.replace(tzinfo=timezone.utc)
+    if end_time.tzinfo is None:
+        end_time = end_time.replace(tzinfo=timezone.utc)
+    if end_time <= start_time:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Return time must be after pickup time")
+    if start_time < datetime.now(timezone.utc) - timedelta(minutes=5):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Pickup time must be in the future")
+    if str(vehicle.owner_id) == str(current_user_data["user_id"]):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot book your own vehicle")
+    if not booking_data.availability_slot_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An availability slot is required")
+
+    # Validate availability slot
     availability_slot_uuid = None
     if booking_data.availability_slot_id:
         try:
@@ -110,17 +149,32 @@ def create_booking(
                 detail="Booking time must be within availability slot time"
             )
     
+    # Rental length limits and server-side pricing
+    if slot.min_rental_hours and math.ceil((end_time - start_time).total_seconds() / 3600) < slot.min_rental_hours:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Minimum rental is {slot.min_rental_hours} hours")
+    if slot.max_rental_hours and math.ceil((end_time - start_time).total_seconds() / 3600) > slot.max_rental_hours:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"Maximum rental is {slot.max_rental_hours} hours")
+    price = calculate_price(slot, start_time, end_time)
+    if abs(price["total_amount"] - Decimal(str(booking_data.total_amount))) > Decimal("1"):
+        logger.warning("Client price differs from server price", extra={
+            "user_id": current_user_data["user_id"],
+            "client_total": float(booking_data.total_amount),
+            "server_total": float(price["total_amount"]),
+        })
+
     # Create booking
     booking = Booking(
         vehicle_id=vehicle_uuid,
         renter_id=current_user_data["user_id"],
         availability_slot_id=availability_slot_uuid,
-        start_time=booking_data.start_time,
-        end_time=booking_data.end_time,
-        base_amount=booking_data.base_amount,
-        security_deposit=booking_data.security_deposit,
-        platform_fee=booking_data.platform_fee,
-        total_amount=booking_data.total_amount,
+        start_time=start_time,
+        end_time=end_time,
+        base_amount=price["base_amount"],
+        security_deposit=price["security_deposit"],
+        platform_fee=price["platform_fee"],
+        total_amount=price["total_amount"],
         pickup_address=booking_data.pickup_address,
         dropoff_address=booking_data.dropoff_address,
         special_instructions=booking_data.special_instructions
