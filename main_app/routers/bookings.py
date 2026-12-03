@@ -10,6 +10,8 @@ from ..models import Booking, VehicleModel, VehicleAvailabilitySlot
 from ..schemas import BookingRequest, BookingResponse
 from ..auth import get_current_user
 from ..logging_config import get_logger, log_error
+from ..payment.models import Payment
+from ..payment.service import PaymentService, CashfreeError
 
 logger = get_logger(__name__)
 
@@ -321,6 +323,55 @@ def cancel_booking(
             detail="Cannot cancel completed or already cancelled booking"
         )
     
+    # Paid booking: refund first (full amount), and only cancel if the refund succeeds
+    if booking.payment_status == 'paid':
+        if booking.start_time <= datetime.now(timezone.utc):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="A paid booking cannot be cancelled after the rental has started"
+            )
+        payment = db.query(Payment).filter(
+            Payment.booking_id == booking.id,
+            Payment.status == 'paid'
+        ).first()
+        if not payment:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Payment record not found. Please contact support."
+            )
+        try:
+            # Marks payment refunded and booking cancelled, and commits
+            refund = PaymentService(db).process_refund(payment.id, None, "Cancelled by user")
+        except (CashfreeError, ValueError) as e:
+            db.rollback()
+            log_error(logger, e, {
+                "booking_id": str(booking_uuid),
+                "user_id": current_user_data["user_id"]
+            }, "booking_cancellation_refund_error")
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Refund could not be processed, so the booking was not cancelled. Please try again."
+            )
+        except Exception as e:
+            db.rollback()
+            log_error(logger, e, {
+                "booking_id": str(booking_uuid),
+                "user_id": current_user_data["user_id"]
+            }, "booking_cancellation_error")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Failed to cancel booking"
+            )
+        logger.info(f"Paid booking cancelled with refund", extra={
+            "booking_id": str(booking_uuid),
+            "user_id": current_user_data["user_id"],
+            "refund_amount": refund["amount"]
+        })
+        return {
+            "message": "Booking cancelled and refund initiated",
+            "refund_amount": refund["amount"]
+        }
+
     booking.status = 'cancelled'
     booking.cancelled_at = datetime.now(timezone.utc)
     booking.cancellation_reason = "Cancelled by user"
