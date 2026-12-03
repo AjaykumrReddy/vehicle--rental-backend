@@ -7,7 +7,15 @@ from ..auth import get_current_user
 from .schemas import CreatePaymentRequest, PaymentOrderResponse, VerifyPaymentRequest, PaymentResponse, RefundRequest
 from .service import PaymentService
 from .models import Payment
+from ..models import Booking, VehicleModel
 import json
+import os
+
+
+def _is_admin(user_id: UUID) -> bool:
+    """Admins are listed in the ADMIN_USER_IDS env var (comma separated user UUIDs)."""
+    admins = {a.strip() for a in os.getenv("ADMIN_USER_IDS", "").split(",") if a.strip()}
+    return str(user_id) in admins
 
 router = APIRouter(prefix="/payments", tags=["payments"])
 
@@ -155,9 +163,25 @@ async def process_refund(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Process refund for a payment (Admin/Owner only)"""
+    """Process refund for a payment. Only the vehicle's owner or an admin may refund."""
     try:
-        # Add authorization check for admin/owner
+        user_id = UUID(str(current_user["user_id"]))
+
+        payment = db.query(Payment).filter(Payment.id == request.payment_id).first()
+        if not payment:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Payment not found")
+
+        owner_id = db.query(VehicleModel.owner_id).join(
+            Booking, Booking.vehicle_id == VehicleModel.id
+        ).filter(Booking.id == payment.booking_id).scalar()
+
+        if not (_is_admin(user_id) or owner_id == user_id):
+            print(f"#refund - denied for user {user_id} on payment {request.payment_id}")
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not allowed to refund this payment"
+            )
+
         payment_service = PaymentService(db)
         
         result = payment_service.process_refund(
@@ -168,12 +192,15 @@ async def process_refund(
         
         return result
     
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e)
         )
     except Exception as e:
+        print(f"#process_refund - exception - {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Refund processing failed"

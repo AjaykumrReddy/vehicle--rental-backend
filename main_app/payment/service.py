@@ -246,7 +246,9 @@ class PaymentService:
         if not payment or payment.status != "paid":
             raise ValueError("Payment not found or not eligible for refund")
 
-        refund_amount = amount or float(payment.amount)
+        refund_amount = amount if amount is not None else float(payment.amount)
+        if refund_amount <= 0 or refund_amount > float(payment.amount):
+            raise ValueError("Refund amount must be between 0 and the paid amount")
         refund = self.cashfree.create_refund(
             payment.cashfree_order_id,
             refund_id=f"rf_{payment.id.hex}_{int(time.time())}",

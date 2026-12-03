@@ -35,5 +35,5 @@ class PaymentResponse(BaseModel):
 
 class RefundRequest(BaseModel):
     payment_id: UUID
-    amount: Optional[float] = None  # Partial refund if specified
+    amount: Optional[float] = Field(None, gt=0)  # Partial refund if specified
     reason: Optional[str] = None
