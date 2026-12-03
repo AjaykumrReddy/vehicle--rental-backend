@@ -15,6 +15,9 @@ from sqlalchemy.orm import Session
 from ..models import Booking, User
 from .models import Payment
 from .schemas import CreatePaymentRequest, VerifyPaymentRequest
+from ..logging_config import get_logger
+
+logger = get_logger(__name__)
 
 CASHFREE_API_VERSION = "2023-08-01"
 CASHFREE_BASE_URLS = {
@@ -226,19 +229,39 @@ class PaymentService:
         data = event.get("data", {})
         order_id = data.get("order", {}).get("order_id")
         cf_payment = data.get("payment", {})
+        # Details go in the message itself so they show in plain-text logs (no payload/PII logged)
+        logger.info(f"Cashfree webhook received: type={event_type} order_id={order_id}")
+
         if not order_id:
+            # Most likely a different payload format (e.g. another webhook version)
+            logger.warning(
+                f"Cashfree webhook ignored: no data.order.order_id; "
+                f"top_level_keys={sorted(event.keys())} data_keys={sorted(data.keys()) if isinstance(data, dict) else type(data).__name__}"
+            )
             return
+
         payment = self.db.query(Payment).filter(Payment.cashfree_order_id == order_id).first()
         if not payment:
+            logger.warning(f"Cashfree webhook ignored: no payment found for order_id={order_id}")
             return
 
         if event_type == "PAYMENT_SUCCESS_WEBHOOK":
+            if payment.status == "paid":
+                logger.info(f"Cashfree webhook: order_id={order_id} already paid, nothing to do")
+                return
             _mark_paid(self.db, payment, cf_payment)
             self.db.commit()
-        elif event_type == "PAYMENT_FAILED_WEBHOOK" and payment.status == "created":
+            logger.info(f"Cashfree webhook: order_id={order_id} marked PAID, booking confirmed")
+        elif event_type == "PAYMENT_FAILED_WEBHOOK":
+            if payment.status != "created":
+                logger.info(f"Cashfree webhook: order_id={order_id} failure ignored, payment status={payment.status}")
+                return
             payment.failure_reason = cf_payment.get("payment_message")
             payment.updated_at = datetime.now(timezone.utc)
             self.db.commit()
+            logger.info(f"Cashfree webhook: order_id={order_id} failure recorded")
+        else:
+            logger.info(f"Cashfree webhook: unhandled event type={event_type} for order_id={order_id}")
 
     def process_refund(self, payment_id: UUID, amount: float = None, reason: str = None) -> Dict[str, Any]:
         """Process refund for a payment"""

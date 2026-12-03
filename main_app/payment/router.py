@@ -92,6 +92,7 @@ async def cashfree_webhook(request: Request, db: Session = Depends(get_db)):
         request.headers.get("x-webhook-signature", ""),
         request.headers.get("x-webhook-timestamp", ""),
     ):
+        print("#cashfree_webhook - rejected: invalid signature")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid signature")
 
     try:
@@ -99,6 +100,7 @@ async def cashfree_webhook(request: Request, db: Session = Depends(get_db)):
         return {"status": "ok"}
     except Exception as e:
         print(f"#cashfree_webhook - exception - {e}")
+        db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Webhook processing failed"
