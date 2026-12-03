@@ -17,7 +17,7 @@ async def create_payment_order(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Create Razorpay order for booking payment"""
+    """Create Cashfree order for booking payment"""
     print("Received request data:", request)
     try:
         user_id = UUID(current_user["user_id"])
@@ -27,9 +27,10 @@ async def create_payment_order(
         
         return PaymentOrderResponse(
             order_id=result["order_id"],
+            payment_session_id=result["payment_session_id"],
             amount=result["amount"],
             currency=result["currency"],
-            key=result["key"]
+            environment=result["environment"]
         )
     
     except ValueError as e:
@@ -50,7 +51,7 @@ async def verify_payment(
     current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """Verify Razorpay payment and confirm booking"""
+    """Verify the Cashfree order status server-side and confirm booking"""
     try:
         user_id = UUID(current_user["user_id"])
         payment_service = PaymentService(db)
@@ -73,57 +74,23 @@ async def verify_payment(
         )
 
 @router.post("/webhook")
-async def razorpay_webhook(request: Request, db: Session = Depends(get_db)):
-    """Handle Razorpay webhooks for payment status updates"""
+async def cashfree_webhook(request: Request, db: Session = Depends(get_db)):
+    """Handle Cashfree webhooks for payment status updates"""
+    payload = await request.body()
+    service = PaymentService(db)
+
+    if not service.cashfree.verify_webhook_signature(
+        payload,
+        request.headers.get("x-webhook-signature", ""),
+        request.headers.get("x-webhook-timestamp", ""),
+    ):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid signature")
+
     try:
-        payload = await request.body()
-        webhook_signature = request.headers.get("X-Razorpay-Signature")
-        
-        # Verify webhook signature (implement webhook signature verification)
-        # For now, we'll process the webhook data
-        
-        event_data = json.loads(payload)
-        event_type = event_data.get("event")
-        
-        if event_type == "payment.captured":
-            payment_entity = event_data["payload"]["payment"]["entity"]
-            order_id = payment_entity["order_id"]
-            payment_id = payment_entity["id"]
-            
-            # Update payment status
-            payment = db.query(Payment).filter(
-                Payment.razorpay_order_id == order_id
-            ).first()
-            
-            if payment and payment.status == "created":
-                payment.razorpay_payment_id = payment_id
-                payment.status = "paid"
-                payment.payment_method = payment_entity.get("method")
-                
-                # Update booking
-                booking = payment.booking
-                booking.payment_status = "paid"
-                booking.status = "confirmed"
-                
-                db.commit()
-        
-        elif event_type == "payment.failed":
-            payment_entity = event_data["payload"]["payment"]["entity"]
-            order_id = payment_entity["order_id"]
-            
-            # Update payment status
-            payment = db.query(Payment).filter(
-                Payment.razorpay_order_id == order_id
-            ).first()
-            
-            if payment:
-                payment.status = "failed"
-                payment.failure_reason = payment_entity.get("error_description")
-                db.commit()
-        
+        service.handle_webhook(json.loads(payload))
         return {"status": "ok"}
-    
     except Exception as e:
+        print(f"#cashfree_webhook - exception - {e}")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Webhook processing failed"

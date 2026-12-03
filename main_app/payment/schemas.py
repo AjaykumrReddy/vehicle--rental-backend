@@ -11,20 +11,19 @@ class CreatePaymentRequest(BaseModel):
 
 class PaymentOrderResponse(BaseModel):
     order_id: str
-    amount: int  # Amount in paise for Razorpay
+    payment_session_id: str  # used by the Cashfree checkout on the frontend
+    amount: float  # Amount in rupees
     currency: str
-    key: str  # Razorpay key for frontend
+    environment: str  # sandbox | production
 
 class VerifyPaymentRequest(BaseModel):
-    razorpay_order_id: str
-    razorpay_payment_id: str
-    razorpay_signature: str
+    order_id: str
 
 class PaymentResponse(BaseModel):
     id: UUID
     booking_id: UUID
-    razorpay_order_id: str
-    razorpay_payment_id: Optional[str]
+    cashfree_order_id: str
+    cashfree_payment_id: Optional[str]
     amount: float
     currency: str
     status: str

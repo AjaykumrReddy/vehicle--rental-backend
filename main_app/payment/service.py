@@ -1,196 +1,274 @@
-import razorpay
-import hmac
+import base64
 import hashlib
-from typing import Dict, Any
-from sqlalchemy.orm import Session
-from uuid import UUID
-from decimal import Decimal
+import hmac
+import os
+import re
+import time
 from datetime import datetime, timezone
-from ..models import Booking
+from decimal import Decimal
+from typing import Any, Dict, Optional
+from uuid import UUID
+
+import requests
+from sqlalchemy.orm import Session
+
+from ..models import Booking, User
 from .models import Payment
 from .schemas import CreatePaymentRequest, VerifyPaymentRequest
-import os
 
-class RazorpayService:
+CASHFREE_API_VERSION = "2023-08-01"
+CASHFREE_BASE_URLS = {
+    "sandbox": "https://sandbox.cashfree.com/pg",
+    "production": "https://api.cashfree.com/pg",
+}
+REQUEST_TIMEOUT = 15
+
+
+class CashfreeError(Exception):
+    pass
+
+
+class CashfreeService:
     def __init__(self):
-        self.key_id = os.getenv("RAZORPAY_KEY_ID")
-        self.key_secret = os.getenv("RAZORPAY_KEY_SECRET")
-        
-        print(f"Razorpay Key ID: {self.key_id}")
-        print(f"Razorpay Key Secret: {'*' * len(self.key_secret) if self.key_secret else None}")
-        
-        if not self.key_id or not self.key_secret:
-            raise ValueError("Razorpay credentials not found in environment variables")
-        
-        try:
-            self.client = razorpay.Client(auth=(self.key_id, self.key_secret))
-            print("Razorpay client initialized successfully")
-        except Exception as e:
-            print(f"Razorpay client initialization failed: {e}")
-            raise
-    
-    def create_order(self, amount: float, currency: str = "INR", receipt: str = None) -> Dict[str, Any]:
-        """Create Razorpay order"""
-        amount_paise = int(amount * 100)  # Convert to paise
-        
-        order_data = {
-            "amount": amount_paise,
-            "currency": currency,
-            "receipt": receipt or f"order_{datetime.now().timestamp()}",
-            "payment_capture": 1  # Auto capture
+        self.app_id = os.getenv("CASHFREE_APP_ID")
+        self.secret_key = os.getenv("CASHFREE_SECRET_KEY")
+        if not self.app_id or not self.secret_key:
+            raise ValueError("Cashfree credentials not found in environment variables")
+
+        # CASHFREE_ENV: "sandbox" (default) or "production"
+        self.environment = os.getenv("CASHFREE_ENV", "sandbox").lower()
+        if self.environment not in CASHFREE_BASE_URLS:
+            raise ValueError("CASHFREE_ENV must be 'sandbox' or 'production'")
+        self.base_url = CASHFREE_BASE_URLS[self.environment]
+
+    @property
+    def _headers(self) -> Dict[str, str]:
+        return {
+            "x-client-id": self.app_id,
+            "x-client-secret": self.secret_key,
+            "x-api-version": CASHFREE_API_VERSION,
+            "Content-Type": "application/json",
         }
-        
-        return self.client.order.create(data=order_data)
-    
-    def verify_signature(self, razorpay_order_id: str, razorpay_payment_id: str, razorpay_signature: str) -> bool:
-        """Verify Razorpay payment signature"""
-        generated_signature = hmac.new(
-            self.key_secret.encode(),
-            f"{razorpay_order_id}|{razorpay_payment_id}".encode(),
-            hashlib.sha256
-        ).hexdigest()
-        
-        return hmac.compare_digest(generated_signature, razorpay_signature)
-    
-    def get_payment_details(self, payment_id: str) -> Dict[str, Any]:
-        """Get payment details from Razorpay"""
-        return self.client.payment.fetch(payment_id)
-    
-    def create_refund(self, payment_id: str, amount: int = None) -> Dict[str, Any]:
-        """Create refund for a payment"""
-        refund_data = {}
-        if amount:
-            refund_data["amount"] = amount
-        
-        return self.client.payment.refund(payment_id, refund_data)
+
+    def _request(self, method: str, path: str, json: Optional[dict] = None) -> Any:
+        try:
+            resp = requests.request(
+                method, f"{self.base_url}{path}", headers=self._headers,
+                json=json, timeout=REQUEST_TIMEOUT,
+            )
+        except requests.RequestException as e:
+            raise CashfreeError(f"Could not reach Cashfree: {e}")
+        if not resp.ok:
+            try:
+                message = resp.json().get("message", resp.text)
+            except ValueError:
+                message = resp.text
+            raise CashfreeError(f"Cashfree error ({resp.status_code}): {message}")
+        return resp.json()
+
+    def create_order(self, order_id: str, amount: float, currency: str,
+                     customer: Dict[str, str], return_url: str,
+                     notify_url: Optional[str] = None) -> Dict[str, Any]:
+        """Create a Cashfree order; the response contains payment_session_id."""
+        order_meta = {"return_url": return_url}
+        if notify_url:
+            order_meta["notify_url"] = notify_url
+        body = {
+            "order_id": order_id,
+            "order_amount": round(float(amount), 2),  # Cashfree takes rupees, not paise
+            "order_currency": currency,
+            "customer_details": customer,
+            "order_meta": order_meta,
+        }
+        return self._request("POST", "/orders", body)
+
+    def get_order(self, order_id: str) -> Dict[str, Any]:
+        return self._request("GET", f"/orders/{order_id}")
+
+    def get_order_payments(self, order_id: str) -> list:
+        return self._request("GET", f"/orders/{order_id}/payments")
+
+    def create_refund(self, order_id: str, refund_id: str, amount: float,
+                      note: Optional[str] = None) -> Dict[str, Any]:
+        body = {"refund_amount": round(float(amount), 2), "refund_id": refund_id}
+        if note:
+            body["refund_note"] = note[:100]
+        return self._request("POST", f"/orders/{order_id}/refunds", body)
+
+    def verify_webhook_signature(self, raw_body: bytes, signature: str, timestamp: str) -> bool:
+        """signature = base64(HMAC-SHA256(timestamp + raw_body, secret_key))"""
+        if not signature or not timestamp:
+            return False
+        digest = hmac.new(
+            self.secret_key.encode(), timestamp.encode() + raw_body, hashlib.sha256
+        ).digest()
+        return hmac.compare_digest(base64.b64encode(digest).decode(), signature)
+
+
+def _mark_paid(db: Session, payment: Payment, cf_payment: Optional[dict]) -> None:
+    """Idempotently mark a payment and its booking as paid."""
+    if payment.status == "paid":
+        return
+    if cf_payment:
+        payment.cashfree_payment_id = str(cf_payment.get("cf_payment_id") or "") or None
+        method = cf_payment.get("payment_group")
+        payment.payment_method = method
+    payment.status = "paid"
+    payment.failure_reason = None
+    payment.updated_at = datetime.now(timezone.utc)
+
+    booking = payment.booking
+    booking.payment_status = "paid"
+    booking.payment_id = payment.cashfree_payment_id or payment.cashfree_order_id
+    booking.status = "confirmed"
+    booking.confirmed_at = datetime.now(timezone.utc)
+
 
 class PaymentService:
     def __init__(self, db: Session):
         self.db = db
-        self.razorpay = RazorpayService()
-    
+        self.cashfree = CashfreeService()
+
     def create_payment_order(self, request: CreatePaymentRequest, user_id: UUID) -> Dict[str, Any]:
-        """Create payment order for booking"""
-        # Verify booking exists and belongs to user
+        """Create a Cashfree order for a booking"""
         booking = self.db.query(Booking).filter(
             Booking.id == request.booking_id,
             Booking.renter_id == user_id,
             Booking.payment_status == "pending"
         ).first()
-        
         if not booking:
             raise ValueError("Booking not found or already paid")
-        
-        # Create Razorpay order
-        razorpay_order = self.razorpay.create_order(
-            amount=request.amount,
-            currency=request.currency,
-            receipt=f"bk_{str(request.booking_id)[:32]}"
+
+        user = self.db.query(User).filter(User.id == user_id).first()
+        if not user:
+            raise ValueError("User not found")
+
+        # Cashfree needs a 10 digit phone number
+        phone = re.sub(r"\D", "", user.phone_number or "")[-10:]
+        customer = {
+            "customer_id": str(user_id).replace("-", ""),
+            "customer_phone": phone,
+            "customer_name": user.full_name or "Customer",
+        }
+        if user.email:
+            customer["customer_email"] = user.email
+
+        # A fresh order id per attempt (Cashfree order ids must be unique)
+        order_id = f"bk_{booking.id.hex}_{int(time.time())}"
+        return_url = os.getenv(
+            "CASHFREE_RETURN_URL", "https://example.com/payment-return"
+        ) + f"?order_id={order_id}"
+        notify_url = os.getenv("CASHFREE_WEBHOOK_URL")  # public https URL of POST /payments/webhook
+
+        # Charge the server-side booking amount rather than trusting the client
+        amount = float(booking.total_amount)
+
+        order = self.cashfree.create_order(
+            order_id=order_id, amount=amount, currency=request.currency,
+            customer=customer, return_url=return_url, notify_url=notify_url,
         )
-        
-        # Save payment record
+
         payment = Payment(
             booking_id=request.booking_id,
             user_id=user_id,
-            razorpay_order_id=razorpay_order["id"],
-            amount=Decimal(str(request.amount)),
+            cashfree_order_id=order["order_id"],
+            amount=Decimal(str(amount)),
             currency=request.currency,
-            status="created"
+            status="created",
         )
-        
         self.db.add(payment)
         self.db.commit()
         self.db.refresh(payment)
-        
+
         return {
             "payment_id": str(payment.id),
-            "order_id": razorpay_order["id"],
-            "amount": razorpay_order["amount"],
-            "currency": razorpay_order["currency"],
-            "key": self.razorpay.key_id
+            "order_id": order["order_id"],
+            "payment_session_id": order["payment_session_id"],
+            "amount": amount,
+            "currency": request.currency,
+            "environment": self.cashfree.environment,
         }
-    
+
     def verify_payment(self, request: VerifyPaymentRequest, user_id: UUID) -> Dict[str, Any]:
-        """Verify and confirm payment"""
-        # Find payment record
+        """Ask Cashfree for the order's real status and confirm the booking if paid"""
         payment = self.db.query(Payment).filter(
-            Payment.razorpay_order_id == request.razorpay_order_id,
+            Payment.cashfree_order_id == request.order_id,
             Payment.user_id == user_id
         ).first()
-        
         if not payment:
             raise ValueError("Payment not found")
-        
-        # Verify signature
-        if not self.razorpay.verify_signature(
-            request.razorpay_order_id,
-            request.razorpay_payment_id,
-            request.razorpay_signature
-        ):
-            payment.status = "failed"
-            payment.failure_reason = "Invalid signature"
-            self.db.commit()
-            raise ValueError("Payment verification failed")
-        
-        # Get payment details from Razorpay
-        payment_details = self.razorpay.get_payment_details(request.razorpay_payment_id)
-        
-        # Update payment record
-        payment.razorpay_payment_id = request.razorpay_payment_id
-        payment.razorpay_signature = request.razorpay_signature
-        payment.status = "paid"
-        payment.payment_method = payment_details.get("method")
-        payment.updated_at = datetime.now(timezone.utc)
-        
-        # Update booking status
-        booking = payment.booking
-        booking.payment_status = "paid"
-        booking.payment_id = request.razorpay_payment_id
-        booking.status = "confirmed"
-        booking.confirmed_at = datetime.now(timezone.utc)
-        
+
+        order = self.cashfree.get_order(request.order_id)
+        order_status = order.get("order_status")
+
+        if order_status != "PAID":
+            if order_status in ("EXPIRED", "TERMINATED"):
+                payment.status = "failed"
+                payment.failure_reason = f"Order {order_status.lower()}"
+                self.db.commit()
+            raise ValueError(f"Payment not completed (status: {order_status})")
+
+        attempts = self.cashfree.get_order_payments(request.order_id)
+        successful = next((p for p in attempts if p.get("payment_status") == "SUCCESS"), None)
+        _mark_paid(self.db, payment, successful)
         self.db.commit()
-        
+
         return {
             "success": True,
             "payment_id": str(payment.id),
-            "booking_id": str(booking.id),
-            "status": "confirmed"
+            "booking_id": str(payment.booking.id),
+            "cashfree_payment_id": payment.cashfree_payment_id,
+            "status": "confirmed",
         }
-    
+
+    def handle_webhook(self, event: dict) -> None:
+        event_type = event.get("type")
+        data = event.get("data", {})
+        order_id = data.get("order", {}).get("order_id")
+        cf_payment = data.get("payment", {})
+        if not order_id:
+            return
+        payment = self.db.query(Payment).filter(Payment.cashfree_order_id == order_id).first()
+        if not payment:
+            return
+
+        if event_type == "PAYMENT_SUCCESS_WEBHOOK":
+            _mark_paid(self.db, payment, cf_payment)
+            self.db.commit()
+        elif event_type == "PAYMENT_FAILED_WEBHOOK" and payment.status == "created":
+            payment.failure_reason = cf_payment.get("payment_message")
+            payment.updated_at = datetime.now(timezone.utc)
+            self.db.commit()
+
     def process_refund(self, payment_id: UUID, amount: float = None, reason: str = None) -> Dict[str, Any]:
         """Process refund for a payment"""
         payment = self.db.query(Payment).filter(Payment.id == payment_id).first()
-        
         if not payment or payment.status != "paid":
             raise ValueError("Payment not found or not eligible for refund")
-        
+
         refund_amount = amount or float(payment.amount)
-        refund_amount_paise = int(refund_amount * 100)
-        
-        # Create refund in Razorpay
-        refund = self.razorpay.create_refund(
-            payment.razorpay_payment_id,
-            refund_amount_paise
+        refund = self.cashfree.create_refund(
+            payment.cashfree_order_id,
+            refund_id=f"rf_{payment.id.hex}_{int(time.time())}",
+            amount=refund_amount,
+            note=reason,
         )
-        
-        # Update payment record
+
         payment.status = "refunded"
         payment.refund_amount = Decimal(str(refund_amount))
         payment.refunded_at = datetime.now(timezone.utc)
-        
-        # Update booking
+
         booking = payment.booking
         booking.payment_status = "refunded"
         booking.status = "cancelled"
         booking.cancelled_at = datetime.now(timezone.utc)
         booking.cancellation_reason = reason or "Refund processed"
-        
+
         self.db.commit()
-        
+
         return {
             "success": True,
-            "refund_id": refund["id"],
+            "refund_id": refund.get("cf_refund_id") or refund.get("refund_id"),
             "amount": refund_amount,
-            "status": "refunded"
+            "status": "refunded",
         }

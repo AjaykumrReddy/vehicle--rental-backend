@@ -10,16 +10,15 @@ class Payment(Base):
     booking_id = Column(UUID(as_uuid=True), ForeignKey('bookings.id'), nullable=False, index=True)
     user_id = Column(UUID(as_uuid=True), ForeignKey('users.id'), nullable=False, index=True)
     
-    # Razorpay fields
-    razorpay_order_id = Column(Text, nullable=False, unique=True, index=True)
-    razorpay_payment_id = Column(Text, nullable=True, index=True)
-    razorpay_signature = Column(Text, nullable=True)
+    # Cashfree fields
+    cashfree_order_id = Column(Text, nullable=False, unique=True, index=True)
+    cashfree_payment_id = Column(Text, nullable=True, index=True)
     
     # Payment details
     amount = Column(Numeric(10, 2), nullable=False)
     currency = Column(Text, server_default=text("'INR'"))
     status = Column(Text, server_default=text("'created'"), index=True)  # created, paid, failed, refunded
-    payment_method = Column(Text, nullable=True)  # card, netbanking, upi, wallet
+    payment_method = Column(Text, nullable=True)  # Cashfree payment_group: credit_card, debit_card, upi, net_banking, wallet ...
     
     # Metadata
     failure_reason = Column(Text, nullable=True)
