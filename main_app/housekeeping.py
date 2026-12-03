@@ -1,0 +1,158 @@
+"""Cleans up bookings that never finished, so vehicles are not blocked and renters are not left paying for nothing.
+
+Rules
+  1. Unpaid bookings (pending) are cancelled after UNPAID_EXPIRY_MINUTES, or once their start time has passed.
+  2. Paid bookings the owner never started are cancelled and fully refunded NO_SHOW_GRACE_MINUTES after pickup
+     time (or at the end of the booking if that is sooner).
+  3. Payments that arrived for an already-cancelled booking (a late payment) are refunded.
+
+Trips still in progress past their end time are left alone; the owner sees them flagged as overdue.
+
+Runs on a timer inside the API, opportunistically from the booking list endpoints, and from the
+/internal/housekeeping endpoint for an external cron. It is safe to run concurrently: each booking is locked
+with SKIP LOCKED and re-checked before it is changed.
+"""
+import asyncio
+import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Dict
+
+from sqlalchemy import and_, or_
+from sqlalchemy.orm import Session
+
+from .db import SessionLocal
+from .logging_config import get_logger, log_error
+from .models import Booking
+from .payment.models import Payment
+from .payment.service import CashfreeError, PaymentService
+
+logger = get_logger(__name__)
+
+UNPAID_EXPIRY_MINUTES = 60
+NO_SHOW_GRACE_MINUTES = 60
+BATCH = 25
+LOOP_SECONDS = 300
+THROTTLE_SECONDS = 60
+
+_last_run = 0.0
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def expire_unpaid(db: Session) -> int:
+    now = _now()
+    stale = db.query(Booking).filter(
+        Booking.status == "pending",
+        Booking.payment_status == "pending",
+        or_(Booking.created_at < now - timedelta(minutes=UNPAID_EXPIRY_MINUTES), Booking.start_time < now),
+    ).with_for_update(skip_locked=True).limit(BATCH).all()
+    for booking in stale:
+        booking.status = "cancelled"
+        booking.cancelled_at = now
+        booking.cancellation_reason = "Payment not completed in time"
+    if stale:
+        db.commit()
+    return len(stale)
+
+
+def expire_no_shows(db: Session) -> int:
+    """Paid, confirmed, never started: cancel and refund in full. One booking at a time, each locked."""
+    now = _now()
+    grace = timedelta(minutes=NO_SHOW_GRACE_MINUTES)
+    done, skipped = 0, []
+    for _ in range(BATCH):
+        query = db.query(Booking).filter(
+            Booking.status == "confirmed",
+            Booking.payment_status == "paid",
+            or_(Booking.start_time < now - grace, Booking.end_time < now),
+        )
+        if skipped:
+            query = query.filter(Booking.id.notin_(skipped))
+        booking = query.with_for_update(skip_locked=True).first()
+        if not booking:
+            break
+        payment = db.query(Payment).filter(Payment.booking_id == booking.id, Payment.status == "paid").first()
+        if not payment:
+            logger.warning(f"Housekeeping: booking {booking.id} is paid but has no paid payment record, skipping")
+            skipped.append(booking.id)
+            db.rollback()
+            continue
+        try:
+            PaymentService(db).process_refund(payment.id, None, "Trip was not started")
+            done += 1
+        except (CashfreeError, ValueError) as e:
+            skipped.append(booking.id)
+            db.rollback()
+            log_error(logger, e, {"booking_id": str(booking.id)}, "housekeeping_no_show_refund_error")
+    return done
+
+
+def refund_late_payments(db: Session) -> int:
+    """A payment that landed after its booking was auto-cancelled must not be kept."""
+    done, skipped = 0, []
+    for _ in range(BATCH):
+        query = db.query(Payment).join(Booking, Booking.id == Payment.booking_id).filter(
+            Payment.status == "paid",
+            Payment.refund_amount.is_(None),
+            Booking.status == "cancelled",
+        )
+        if skipped:
+            query = query.filter(Payment.id.notin_(skipped))
+        payment = query.with_for_update(skip_locked=True, of=Payment).first()
+        if not payment:
+            break
+        try:
+            PaymentService(db).process_refund(payment.id, None, "Booking was cancelled before payment arrived")
+            done += 1
+        except (CashfreeError, ValueError) as e:
+            skipped.append(payment.id)
+            db.rollback()
+            log_error(logger, e, {"payment_id": str(payment.id)}, "housekeeping_late_payment_refund_error")
+    return done
+
+
+def run_housekeeping() -> Dict[str, int]:
+    """One full pass with its own session."""
+    global _last_run
+    _last_run = time.monotonic()
+    result = {"unpaid_cancelled": 0, "no_shows_refunded": 0, "late_payments_refunded": 0}
+    db = SessionLocal()
+    try:
+        result["unpaid_cancelled"] = expire_unpaid(db)
+        result["no_shows_refunded"] = expire_no_shows(db)
+        result["late_payments_refunded"] = refund_late_payments(db)
+        if any(result.values()):
+            logger.info(f"Housekeeping: {result}")
+    except Exception as e:
+        db.rollback()
+        log_error(logger, e, {}, "housekeeping_error")
+    finally:
+        db.close()
+    return result
+
+
+def run_if_due() -> None:
+    """Cheap hook for request handlers: at most one pass a minute per process, in the background."""
+    global _last_run
+    if time.monotonic() - _last_run >= THROTTLE_SECONDS:
+        _last_run = time.monotonic()
+        threading.Thread(target=run_housekeeping, daemon=True).start()
+
+
+async def housekeeping_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(run_housekeeping)
+        except Exception as e:  # never let the timer die
+            logger.error(f"Housekeeping loop error: {e}")
+        await asyncio.sleep(LOOP_SECONDS)
+
+
+def cron_secret_ok(provided: str) -> bool:
+    secret = os.getenv("CRON_SECRET", "")
+    import hmac
+    return bool(secret) and hmac.compare_digest(provided or "", secret)

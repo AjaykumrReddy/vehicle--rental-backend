@@ -10,6 +10,7 @@ from ..schemas import OwnerDashboardStats, OwnerBookingResponse, BookingActionRe
 from ..auth import get_current_user
 from ..logging_config import get_logger, log_error
 from ..lifecycle import pickup_code, START_EARLY_MINUTES
+from ..housekeeping import run_if_due
 from ..payment.models import Payment
 from ..payment.service import PaymentService, CashfreeError
 import hmac
@@ -184,6 +185,7 @@ def get_active_bookings(
     db: Session = Depends(get_db)
 ):
     """Get all active/confirmed bookings for owner's vehicles"""
+    run_if_due()
     owner_id = current_user_data["user_id"]
     
     bookings_sql = """

@@ -12,6 +12,7 @@ from ..models import Booking, VehicleModel, VehicleAvailabilitySlot
 from ..schemas import BookingRequest, BookingResponse
 from ..auth import get_current_user
 from ..lifecycle import pickup_code
+from ..housekeeping import run_if_due
 from ..logging_config import get_logger, log_error
 from ..payment.models import Payment
 from ..payment.service import PaymentService, CashfreeError
@@ -217,6 +218,7 @@ def get_user_bookings(
     db: Session = Depends(get_db)
 ):
     """Get user bookings with vehicle details - production optimized"""
+    run_if_due()
     try:
         # Validate user_id format
         try:

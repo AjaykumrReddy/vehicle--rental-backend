@@ -123,6 +123,10 @@ def _mark_paid(db: Session, payment: Payment, cf_payment: Optional[dict]) -> Non
     booking = payment.booking
     booking.payment_status = "paid"
     booking.payment_id = payment.cashfree_payment_id or payment.cashfree_order_id
+    if booking.status == "cancelled":
+        # Paid after the booking expired: keep it cancelled; housekeeping refunds this payment
+        logger.warning(f"Payment {payment.id} arrived for cancelled booking {booking.id}")
+        return
     booking.status = "confirmed"
     booking.confirmed_at = datetime.now(timezone.utc)
 

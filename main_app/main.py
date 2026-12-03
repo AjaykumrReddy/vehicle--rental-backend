@@ -8,12 +8,24 @@ from .middleware import LoggingMiddleware
 from .error_middleware import ErrorAuditMiddleware
 from .db import engine
 from .lifecycle import apply_schema_upgrades
+from .housekeeping import housekeeping_loop, run_housekeeping, cron_secret_ok
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import Header, HTTPException
 
 # Initialize logging
 setup_logging()
 apply_schema_upgrades(engine)
 
+@asynccontextmanager
+async def lifespan(_app):
+    task = asyncio.create_task(housekeeping_loop())
+    yield
+    task.cancel()
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="Redi Rental API",
     description="Vehicle rental platform API",
     version="1.0.0"
@@ -47,6 +59,14 @@ app.include_router(error_audit.router)
 @app.get("/")
 def root():
     return {"message": "Redi Rental API", "version": "1.0.1"}
+
+@app.post("/internal/housekeeping")
+def housekeeping_endpoint(x_cron_secret: str = Header(default="")):
+    """For an external cron (it also keeps the free-tier server awake). Needs CRON_SECRET to be set."""
+    if not cron_secret_ok(x_cron_secret):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return run_housekeeping()
+
 
 @app.get("/health")
 def health_check():
