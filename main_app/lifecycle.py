@@ -2,6 +2,7 @@
 import hashlib
 import hmac
 import os
+from datetime import datetime, timedelta
 
 from sqlalchemy import text
 
@@ -12,7 +13,28 @@ logger = get_logger(__name__)
 # Owner may start the trip this long before the booked pickup time.
 START_EARLY_MINUTES = 60
 
+# Pickup hold policy (mirrored in the app: vehicle-rental-app/src/utils/holdPolicy.ts)
+HOLD_MIN_MINUTES = 60        # every booking is held at least this long after pickup time
+HOLD_PERCENT = 0.25          # ... or 25% of the booked length, whichever is longer
+HOLD_MAX_MINUTES = 180       # ... but never more than this
+EXTEND_STEP_MINUTES = 60     # each "renter is late" extension
+MAX_EXTENSIONS = 2
+NO_SHOW_DECISION_MINUTES = 120  # after the hold ends, the owner has this long to mark a no-show; then it auto-refunds
+NO_SHOW_OWNER_SHARE = 1.0    # share of the rental amount (base_amount) the owner keeps on a confirmed no-show
+
+
+def hold_until(start: datetime, end: datetime, extension_minutes: int = 0) -> datetime:
+    minutes = (end - start).total_seconds() / 60
+    base = int(min(HOLD_MAX_MINUTES, max(HOLD_MIN_MINUTES, minutes * HOLD_PERCENT)))
+    return start + timedelta(minutes=base + (extension_minutes or 0))
+
+
+def auto_cancel_at(start: datetime, end: datetime, extension_minutes: int = 0) -> datetime:
+    return hold_until(start, end, extension_minutes) + timedelta(minutes=NO_SHOW_DECISION_MINUTES)
+
+
 SCHEMA_UPGRADES = [
+    "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS start_extension_minutes INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS started_at TIMESTAMPTZ",
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ",
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS deposit_status TEXT NOT NULL DEFAULT 'held'",

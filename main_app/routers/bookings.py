@@ -11,7 +11,7 @@ from ..db import get_db
 from ..models import Booking, VehicleModel, VehicleAvailabilitySlot
 from ..schemas import BookingRequest, BookingResponse
 from ..auth import get_current_user
-from ..lifecycle import pickup_code
+from ..lifecycle import pickup_code, hold_until
 from ..housekeeping import run_if_due
 from ..logging_config import get_logger, log_error
 from ..payment.models import Payment
@@ -349,6 +349,7 @@ def get_booking(
     response = BookingResponse.model_validate(booking)
     if booking.status == 'confirmed' and booking.payment_status == 'paid':
         response.pickup_code = pickup_code(booking.id)
+        response.hold_until = hold_until(booking.start_time, booking.end_time, booking.start_extension_minutes)
     return response
 
 @router.patch("/{booking_id}/cancel")

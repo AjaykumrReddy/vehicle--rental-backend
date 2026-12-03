@@ -2,8 +2,9 @@
 
 Rules
   1. Unpaid bookings (pending) are cancelled after UNPAID_EXPIRY_MINUTES, or once their start time has passed.
-  2. Paid bookings the owner never started are cancelled and fully refunded NO_SHOW_GRACE_MINUTES after pickup
-     time (or at the end of the booking if that is sooner).
+  2. Paid bookings the owner never started are refunded in full once the pickup hold plus the owner's no-show
+     decision window have passed (see lifecycle.hold_until). If the owner marks a no-show before then, the
+     rental amount goes to the owner instead (routers/owner.py).
   3. Payments that arrived for an already-cancelled booking (a late payment) are refunded.
 
 Trips still in progress past their end time are left alone; the owner sees them flagged as overdue.
@@ -25,13 +26,13 @@ from sqlalchemy.orm import Session
 from .db import SessionLocal
 from .logging_config import get_logger, log_error
 from .models import Booking
+from .lifecycle import HOLD_MIN_MINUTES, NO_SHOW_DECISION_MINUTES, auto_cancel_at
 from .payment.models import Payment
 from .payment.service import CashfreeError, PaymentService
 
 logger = get_logger(__name__)
 
 UNPAID_EXPIRY_MINUTES = 60
-NO_SHOW_GRACE_MINUTES = 60
 BATCH = 25
 LOOP_SECONDS = 300
 THROTTLE_SECONDS = 60
@@ -60,32 +61,30 @@ def expire_unpaid(db: Session) -> int:
 
 
 def expire_no_shows(db: Session) -> int:
-    """Paid, confirmed, never started: cancel and refund in full. One booking at a time, each locked."""
+    """Paid, confirmed, never started, and the owner did not act within the decision window: refund in full."""
     now = _now()
-    grace = timedelta(minutes=NO_SHOW_GRACE_MINUTES)
-    done, skipped = 0, []
-    for _ in range(BATCH):
-        query = db.query(Booking).filter(
-            Booking.status == "confirmed",
-            Booking.payment_status == "paid",
-            or_(Booking.start_time < now - grace, Booking.end_time < now),
-        )
-        if skipped:
-            query = query.filter(Booking.id.notin_(skipped))
-        booking = query.with_for_update(skip_locked=True).first()
+    # Cheap superset first (the real deadline depends on length and extensions), then check each in Python.
+    maybe = db.query(Booking.id, Booking.start_time, Booking.end_time, Booking.start_extension_minutes).filter(
+        Booking.status == "confirmed",
+        Booking.payment_status == "paid",
+        Booking.start_time < now - timedelta(minutes=HOLD_MIN_MINUTES + NO_SHOW_DECISION_MINUTES),
+    ).limit(200).all()
+    due = [r.id for r in maybe if auto_cancel_at(r.start_time, r.end_time, r.start_extension_minutes) <= now]
+
+    done = 0
+    for booking_id in due[:BATCH]:
+        booking = db.query(Booking).filter(Booking.id == booking_id, Booking.status == "confirmed").with_for_update(skip_locked=True).first()
         if not booking:
-            break
+            continue
         payment = db.query(Payment).filter(Payment.booking_id == booking.id, Payment.status == "paid").first()
         if not payment:
             logger.warning(f"Housekeeping: booking {booking.id} is paid but has no paid payment record, skipping")
-            skipped.append(booking.id)
             db.rollback()
             continue
         try:
-            PaymentService(db).process_refund(payment.id, None, "Trip was not started")
+            PaymentService(db).process_refund(payment.id, None, "Owner did not start the trip")
             done += 1
         except (CashfreeError, ValueError) as e:
-            skipped.append(booking.id)
             db.rollback()
             log_error(logger, e, {"booking_id": str(booking.id)}, "housekeeping_no_show_refund_error")
     return done

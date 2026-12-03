@@ -136,6 +136,7 @@ class BookingResponse(BaseModel):
     completed_at: Optional[datetime] = None
     deposit_status: Optional[str] = None
     cancellation_reason: Optional[str] = None
+    hold_until: Optional[datetime] = None  # confirmed, unstarted bookings: pickup is held until this time
     pickup_code: Optional[str] = None  # only sent to the renter while the booking is confirmed
 
     class Config:

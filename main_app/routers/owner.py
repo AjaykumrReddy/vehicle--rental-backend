@@ -9,7 +9,8 @@ from ..models import VehicleModel, Booking, VehicleAvailabilitySlot, VehiclePhot
 from ..schemas import OwnerDashboardStats, OwnerBookingResponse, BookingActionRequest, TripStartRequest, TripCompleteRequest
 from ..auth import get_current_user
 from ..logging_config import get_logger, log_error
-from ..lifecycle import pickup_code, START_EARLY_MINUTES
+from ..lifecycle import (pickup_code, START_EARLY_MINUTES, hold_until, auto_cancel_at, EXTEND_STEP_MINUTES,
+                         MAX_EXTENSIONS, NO_SHOW_OWNER_SHARE)
 from ..housekeeping import run_if_due
 from ..payment.models import Payment
 from ..payment.service import PaymentService, CashfreeError
@@ -192,7 +193,7 @@ def get_active_bookings(
         SELECT 
             b.id, b.start_time, b.end_time, b.status, b.total_amount, b.created_at,
             b.pickup_address, b.dropoff_address, b.payment_status, b.started_at,
-            b.security_deposit, b.deposit_status,
+            b.security_deposit, b.deposit_status, b.base_amount, b.start_extension_minutes,
             v.vehicle_type, v.brand, v.model, v.license_plate,
             u.full_name as renter_name, u.phone_number as renter_phone
         FROM bookings b
@@ -225,6 +226,9 @@ def get_active_bookings(
             "dropoff_address": booking.dropoff_address,
             "payment_status": (booking.payment_status or "").upper(),
             "started_at": booking.started_at.isoformat() if booking.started_at else None,
+            "hold_until": hold_until(booking.start_time, booking.end_time, booking.start_extension_minutes).isoformat() if booking.status == 'confirmed' else None,
+            "can_extend": booking.status == 'confirmed' and booking.start_extension_minutes < EXTEND_STEP_MINUTES * MAX_EXTENSIONS,
+            "base_amount": float(booking.base_amount or 0),
             "security_deposit": float(booking.security_deposit or 0),
             "deposit_status": booking.deposit_status,
             "created_at": booking.created_at.isoformat()
@@ -270,6 +274,65 @@ def start_trip(
     db.commit()
     logger.info("Trip started", extra={"booking_id": str(booking.id), "owner_id": current_user_data["user_id"]})
     return {"message": "Trip started", "status": "ACTIVE", "started_at": now.isoformat()}
+
+
+@router.patch("/bookings/{booking_id}/extend-wait")
+def extend_wait(
+    booking_id: str,
+    current_user_data: dict = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """The renter is running late: hold the pickup for another hour (up to MAX_EXTENSIONS times)."""
+    booking = _owner_booking(db, booking_id, current_user_data["user_id"])
+    now = datetime.now(timezone.utc)
+    if booking.status != 'confirmed' or booking.payment_status != 'paid':
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only paid, confirmed bookings can be extended")
+    if now >= auto_cancel_at(booking.start_time, booking.end_time, booking.start_extension_minutes):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="The waiting period is over")
+    if booking.start_extension_minutes >= EXTEND_STEP_MINUTES * MAX_EXTENSIONS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You have already extended the wait the maximum number of times")
+    booking.start_extension_minutes += EXTEND_STEP_MINUTES
+    db.commit()
+    until = hold_until(booking.start_time, booking.end_time, booking.start_extension_minutes)
+    return {"message": "Pickup held for another hour", "hold_until": until.isoformat(),
+            "can_extend": booking.start_extension_minutes < EXTEND_STEP_MINUTES * MAX_EXTENSIONS}
+
+
+@router.patch("/bookings/{booking_id}/no-show")
+def mark_no_show(
+    booking_id: str,
+    current_user_data: dict = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """The renter never came. After the pickup hold ends the owner keeps the rental amount; the deposit is refunded."""
+    booking = _owner_booking(db, booking_id, current_user_data["user_id"])
+    now = datetime.now(timezone.utc)
+    if booking.status != 'confirmed' or booking.payment_status != 'paid':
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only paid, confirmed bookings can be marked as a no-show")
+    held_until = hold_until(booking.start_time, booking.end_time, booking.start_extension_minutes)
+    if now < held_until:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You can mark a no-show once the pickup hold ends")
+
+    deposit = float(booking.security_deposit or 0)
+    if deposit > 0:
+        payment = db.query(Payment).filter(Payment.booking_id == booking.id, Payment.status == 'paid').first()
+        if not payment:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No paid payment found for this booking")
+        try:
+            PaymentService(db).refund_deposit(payment.id, deposit, "Renter did not show up: deposit returned")
+        except (CashfreeError, ValueError) as e:
+            db.rollback()
+            log_error(logger, e, {"booking_id": str(booking.id)}, "no_show_deposit_refund_error")
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="The deposit refund could not be processed. Please try again.")
+
+    booking.status = 'no_show'
+    booking.completed_at = now
+    booking.cancellation_reason = "Renter did not show up"
+    booking.deposit_status = 'released' if deposit > 0 else 'none'
+    db.commit()
+    owner_amount = round(float(booking.base_amount or 0) * NO_SHOW_OWNER_SHARE, 2)
+    logger.info("Booking marked no-show", extra={"booking_id": str(booking.id), "owner_amount": owner_amount})
+    return {"message": "Marked as a no-show", "status": "NO_SHOW", "owner_amount": owner_amount}
 
 
 @router.patch("/bookings/{booking_id}/complete")
@@ -443,11 +506,11 @@ def get_earnings_summary(
         SELECT 
             DATE(b.completed_at) as date,
             COUNT(b.id) as bookings_count,
-            SUM(b.base_amount) as daily_earnings
+            SUM(CASE WHEN b.status = 'no_show' THEN b.base_amount * :share ELSE b.base_amount END) as daily_earnings
         FROM bookings b
         JOIN vehicles v ON b.vehicle_id = v.id
         WHERE v.owner_id = :owner_id 
-        AND b.status = 'completed'
+        AND b.status IN ('completed', 'no_show')
         AND b.completed_at >= :start_date
         GROUP BY DATE(b.completed_at)
         ORDER BY date DESC
@@ -455,7 +518,8 @@ def get_earnings_summary(
     
     earnings = db.execute(text(earnings_sql), {
         "owner_id": owner_id,
-        "start_date": start_date
+        "start_date": start_date,
+        "share": NO_SHOW_OWNER_SHARE
     }).fetchall()
     
     total_earnings = sum(float(e.daily_earnings) for e in earnings)
