@@ -51,6 +51,19 @@ class VehiclePhoto(Base):
     created_at = Column(DateTime(timezone=True), server_default=text('now()'))
     vehicle = relationship('VehicleModel', backref='photo_list')
 
+class Review(Base):
+    __tablename__ = "reviews"
+    id = Column(UUID(as_uuid=True), primary_key=True, server_default=text('gen_random_uuid()'))
+    booking_id = Column(UUID(as_uuid=True), ForeignKey('bookings.id'), nullable=False, index=True)
+    vehicle_id = Column(UUID(as_uuid=True), ForeignKey('vehicles.id'), nullable=False, index=True)
+    reviewer_id = Column(UUID(as_uuid=True), ForeignKey('users.id'), nullable=False)
+    reviewee_id = Column(UUID(as_uuid=True), ForeignKey('users.id'), nullable=False, index=True)
+    reviewer_role = Column(Text, nullable=False)  # renter (rates the owner/vehicle) or owner (rates the renter)
+    rating = Column(Integer, nullable=False)
+    comment = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=text('now()'))
+
+
 class Booking(Base):
     __tablename__ = "bookings"
     id = Column(UUID(as_uuid=True), primary_key=True, server_default=text('gen_random_uuid()'), index=True)

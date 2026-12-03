@@ -135,6 +135,8 @@ def search_available_vehicles(
                    ST_AsText(v.location::geometry) as location, v.color, v.year, 
                    v.available, v.created_at, u.full_name as owner_name,
                    ROUND(ST_Distance(v.location::geography, ST_GeogFromText(:point))::numeric, 0) as distance_meters,
+                   (SELECT ROUND(AVG(rv.rating)::numeric, 1) FROM reviews rv WHERE rv.vehicle_id = v.id AND rv.reviewer_role = 'renter') as avg_rating,
+                   (SELECT COUNT(*) FROM reviews rv WHERE rv.vehicle_id = v.id AND rv.reviewer_role = 'renter') as review_count,
                    MIN(vas.hourly_rate) as hourly_rate, 
                    MIN(vas.daily_rate) as daily_rate, 
                    MIN(vas.weekly_rate) as weekly_rate,
@@ -244,6 +246,8 @@ def search_vehicle_availability(
                    ST_AsText(v.location::geometry) as location, v.color, v.year,
                    v.available, v.created_at, u.full_name as owner_name,
                    ROUND(ST_Distance(v.location::geography, ST_GeogFromText(:point))::numeric, 0) as distance_meters,
+                   (SELECT ROUND(AVG(rv.rating)::numeric, 1) FROM reviews rv WHERE rv.vehicle_id = v.id AND rv.reviewer_role = 'renter') as avg_rating,
+                   (SELECT COUNT(*) FROM reviews rv WHERE rv.vehicle_id = v.id AND rv.reviewer_role = 'renter') as review_count,
                    COALESCE((
                        SELECT json_agg(json_build_object('id', vp.id, 'photo_url', vp.photo_url, 'is_primary', vp.is_primary))
                        FROM vehicle_photos vp WHERE vp.vehicle_id = v.id
@@ -346,7 +350,9 @@ def get_nearby_vehicles(
         sql = """
             SELECT v.id, v.owner_id, v.vehicle_type, v.brand, v.model, ST_AsText(v.location::geometry) as location,
             v.color, v.year, v.available, v.created_at, u.full_name as owner_name,
-            ROUND(ST_Distance(v.location::geography, ST_GeogFromText(:point))::numeric, 0) as distance_meters
+            ROUND(ST_Distance(v.location::geography, ST_GeogFromText(:point))::numeric, 0) as distance_meters,
+                   (SELECT ROUND(AVG(rv.rating)::numeric, 1) FROM reviews rv WHERE rv.vehicle_id = v.id AND rv.reviewer_role = 'renter') as avg_rating,
+                   (SELECT COUNT(*) FROM reviews rv WHERE rv.vehicle_id = v.id AND rv.reviewer_role = 'renter') as review_count
             FROM vehicles v
             JOIN users u ON v.owner_id = u.id
             WHERE ST_DWithin(v.location::geography, ST_GeogFromText(:point), :radius)

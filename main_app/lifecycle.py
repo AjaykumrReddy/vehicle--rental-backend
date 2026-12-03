@@ -17,6 +17,20 @@ SCHEMA_UPGRADES = [
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS completed_at TIMESTAMPTZ",
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS deposit_status TEXT NOT NULL DEFAULT 'held'",
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS deposit_note TEXT",
+    """CREATE TABLE IF NOT EXISTS reviews (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        booking_id UUID NOT NULL REFERENCES bookings(id),
+        vehicle_id UUID NOT NULL REFERENCES vehicles(id),
+        reviewer_id UUID NOT NULL REFERENCES users(id),
+        reviewee_id UUID NOT NULL REFERENCES users(id),
+        reviewer_role TEXT NOT NULL CHECK (reviewer_role IN ('renter', 'owner')),
+        rating SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+        comment TEXT,
+        created_at TIMESTAMPTZ DEFAULT now(),
+        UNIQUE (booking_id, reviewer_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_reviews_vehicle ON reviews (vehicle_id)",
+    "CREATE INDEX IF NOT EXISTS idx_reviews_reviewee ON reviews (reviewee_id)",
 ]
 
 
