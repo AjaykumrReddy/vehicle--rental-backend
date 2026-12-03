@@ -103,6 +103,8 @@ class Booking(Base):
     deposit_status = Column(Text, nullable=False, server_default=text("'held'"))  # held, released, withheld, none
     deposit_note = Column(Text, nullable=True)
     start_extension_minutes = Column(Integer, nullable=False, server_default=text('0'))
+    reminder_sent_at = Column(DateTime(timezone=True), nullable=True)
+    overdue_notified_at = Column(DateTime(timezone=True), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=text('now()'))
     updated_at = Column(DateTime(timezone=True), server_default=text('now()'))

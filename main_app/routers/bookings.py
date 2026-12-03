@@ -13,6 +13,7 @@ from ..schemas import BookingRequest, BookingResponse
 from ..auth import get_current_user
 from ..lifecycle import pickup_code, hold_until
 from ..housekeeping import run_if_due
+from ..notifications import notify_booking_event
 from ..logging_config import get_logger, log_error
 from ..payment.models import Payment
 from ..payment.service import PaymentService, CashfreeError
@@ -428,6 +429,7 @@ def cancel_booking(
             "user_id": current_user_data["user_id"],
             "refund_amount": refund["amount"]
         })
+        notify_booking_event(booking_uuid, "cancelled_by_renter")
         return {
             "message": "Booking cancelled and refund initiated",
             "refund_amount": refund["amount"]

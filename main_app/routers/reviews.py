@@ -10,6 +10,7 @@ from ..auth import get_current_user
 from ..db import get_db
 from ..logging_config import get_logger, log_error
 from ..models import Booking, Review, VehicleModel
+from ..notifications import notify_user
 
 logger = get_logger(__name__)
 
@@ -82,6 +83,7 @@ def create_review(
         db.rollback()
         log_error(logger, e, {"booking_id": str(booking.id)}, "create_review_error")
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Could not save your rating. Please try again.")
+    notify_user(reviewee, "You got a new rating", f"{body.rating} out of 5 stars from your recent trip.", {"type": "rating_received", "bookingId": str(booking.id)})
     logger.info("Review created", extra={"booking_id": str(booking.id), "role": role, "rating": body.rating})
     return {"message": "Thanks for your feedback", "id": str(review.id)}
 

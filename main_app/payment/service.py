@@ -16,6 +16,7 @@ from ..models import Booking, User
 from .models import Payment
 from .schemas import CreatePaymentRequest, VerifyPaymentRequest
 from ..logging_config import get_logger
+from ..notifications import notify_booking_event
 
 logger = get_logger(__name__)
 
@@ -217,8 +218,11 @@ class PaymentService:
 
         attempts = self.cashfree.get_order_payments(request.order_id)
         successful = next((p for p in attempts if p.get("payment_status") == "SUCCESS"), None)
+        newly_paid = payment.status != "paid"
         _mark_paid(self.db, payment, successful)
         self.db.commit()
+        if newly_paid and payment.booking.status == "confirmed":
+            notify_booking_event(payment.booking.id, "paid")
 
         return {
             "success": True,
@@ -255,6 +259,8 @@ class PaymentService:
                 return
             _mark_paid(self.db, payment, cf_payment)
             self.db.commit()
+            if payment.booking.status == "confirmed":
+                notify_booking_event(payment.booking.id, "paid")
             logger.info(f"Cashfree webhook: order_id={order_id} marked PAID, booking confirmed")
         elif event_type == "PAYMENT_FAILED_WEBHOOK":
             if payment.status != "created":

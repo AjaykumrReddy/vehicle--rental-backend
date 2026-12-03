@@ -15,6 +15,7 @@ from ..housekeeping import run_if_due
 from ..payment.models import Payment
 from ..payment.service import PaymentService, CashfreeError
 import hmac
+from ..notifications import notify_booking_event, notify_user
 
 logger = get_logger(__name__)
 
@@ -272,6 +273,7 @@ def start_trip(
     booking.status = 'active'
     booking.started_at = now
     db.commit()
+    notify_booking_event(booking.id, "trip_started")
     logger.info("Trip started", extra={"booking_id": str(booking.id), "owner_id": current_user_data["user_id"]})
     return {"message": "Trip started", "status": "ACTIVE", "started_at": now.isoformat()}
 
@@ -293,6 +295,7 @@ def extend_wait(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You have already extended the wait the maximum number of times")
     booking.start_extension_minutes += EXTEND_STEP_MINUTES
     db.commit()
+    notify_booking_event(booking.id, "wait_extended")
     until = hold_until(booking.start_time, booking.end_time, booking.start_extension_minutes)
     return {"message": "Pickup held for another hour", "hold_until": until.isoformat(),
             "can_extend": booking.start_extension_minutes < EXTEND_STEP_MINUTES * MAX_EXTENSIONS}
@@ -330,6 +333,7 @@ def mark_no_show(
     booking.cancellation_reason = "Renter did not show up"
     booking.deposit_status = 'released' if deposit > 0 else 'none'
     db.commit()
+    notify_booking_event(booking.id, "no_show")
     owner_amount = round(float(booking.base_amount or 0) * NO_SHOW_OWNER_SHARE, 2)
     logger.info("Booking marked no-show", extra={"booking_id": str(booking.id), "owner_amount": owner_amount})
     return {"message": "Marked as a no-show", "status": "NO_SHOW", "owner_amount": owner_amount}
@@ -375,6 +379,7 @@ def complete_trip(
     booking.deposit_note = note or None
     db.commit()
 
+    notify_booking_event(booking.id, "trip_completed")
     late_minutes = max(0, int((now - booking.end_time).total_seconds() // 60))
     logger.info("Trip completed", extra={"booking_id": str(booking.id), "deposit_status": deposit_status, "late_minutes": late_minutes})
     return {"message": "Trip completed", "status": "COMPLETED", "deposit_status": deposit_status, "late_minutes": late_minutes}

@@ -9,7 +9,8 @@ from ..db import get_db
 from ..models import Conversation, Message, Booking, VehicleModel, User
 from ..schemas import SendMessageRequest, MessageResponse, ConversationSummary
 from ..auth import get_current_user
-from .websocket import notify_new_message, notify_message_read
+from .websocket import notify_new_message, notify_message_read, manager
+from ..notifications import notify_message
 from ..logging_config import get_logger, log_error
 
 logger = get_logger(__name__)
@@ -93,6 +94,9 @@ async def send_message(
             "created_at": message.created_at.isoformat()
         })
         
+        if not manager.user_connections.get(str(recipient_id)):
+            notify_message(recipient_id, sender.full_name, message.message_text, booking_id)
+
         logger.info(f"Message sent successfully", extra={
             "message_id": str(message.id),
             "sender_id": str(user_id),

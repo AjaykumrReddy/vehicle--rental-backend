@@ -29,6 +29,7 @@ from .models import Booking
 from .lifecycle import HOLD_MIN_MINUTES, NO_SHOW_DECISION_MINUTES, auto_cancel_at
 from .payment.models import Payment
 from .payment.service import CashfreeError, PaymentService
+from .notifications import notify_booking_event
 
 logger = get_logger(__name__)
 
@@ -56,7 +57,10 @@ def expire_unpaid(db: Session) -> int:
         booking.cancelled_at = now
         booking.cancellation_reason = "Payment not completed in time"
     if stale:
+        ids = [b.id for b in stale]
         db.commit()
+        for booking_id in ids:
+            notify_booking_event(booking_id, "unpaid_expired")
     return len(stale)
 
 
@@ -84,6 +88,7 @@ def expire_no_shows(db: Session) -> int:
         try:
             PaymentService(db).process_refund(payment.id, None, "Owner did not start the trip")
             done += 1
+            notify_booking_event(booking_id, "auto_refunded")
         except (CashfreeError, ValueError) as e:
             db.rollback()
             log_error(logger, e, {"booking_id": str(booking.id)}, "housekeeping_no_show_refund_error")
@@ -114,16 +119,44 @@ def refund_late_payments(db: Session) -> int:
     return done
 
 
+def send_reminders(db: Session) -> int:
+    """Pickup reminder an hour before, and one nudge when a trip is overdue. Each is sent once."""
+    now = _now()
+    sent = 0
+    due_pickup = db.query(Booking).filter(
+        Booking.status == "confirmed", Booking.payment_status == "paid", Booking.reminder_sent_at.is_(None),
+        Booking.start_time <= now + timedelta(hours=1), Booking.start_time > now - timedelta(hours=1),
+    ).with_for_update(skip_locked=True).limit(BATCH).all()
+    for booking in due_pickup:
+        booking.reminder_sent_at = now
+        sent += 1
+    overdue = db.query(Booking).filter(
+        Booking.status == "active", Booking.overdue_notified_at.is_(None), Booking.end_time < now,
+    ).with_for_update(skip_locked=True).limit(BATCH).all()
+    for booking in overdue:
+        booking.overdue_notified_at = now
+        sent += 1
+    pickup_ids, overdue_ids = [b.id for b in due_pickup], [b.id for b in overdue]
+    if sent:
+        db.commit()
+        for booking_id in pickup_ids:
+            notify_booking_event(booking_id, "pickup_reminder")
+        for booking_id in overdue_ids:
+            notify_booking_event(booking_id, "return_overdue")
+    return sent
+
+
 def run_housekeeping() -> Dict[str, int]:
     """One full pass with its own session."""
     global _last_run
     _last_run = time.monotonic()
-    result = {"unpaid_cancelled": 0, "no_shows_refunded": 0, "late_payments_refunded": 0}
+    result = {"unpaid_cancelled": 0, "no_shows_refunded": 0, "late_payments_refunded": 0, "reminders_sent": 0}
     db = SessionLocal()
     try:
         result["unpaid_cancelled"] = expire_unpaid(db)
         result["no_shows_refunded"] = expire_no_shows(db)
         result["late_payments_refunded"] = refund_late_payments(db)
+        result["reminders_sent"] = send_reminders(db)
         if any(result.values()):
             logger.info(f"Housekeeping: {result}")
     except Exception as e:
