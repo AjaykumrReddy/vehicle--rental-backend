@@ -14,6 +14,7 @@ from ..auth import get_current_user
 from ..lifecycle import pickup_code, hold_until
 from ..housekeeping import run_if_due
 from ..notifications import notify_booking_event
+from .licence import check_can_rent
 from ..logging_config import get_logger, log_error
 from ..payment.models import Payment
 from ..payment.service import PaymentService, CashfreeError
@@ -117,6 +118,9 @@ def create_booking(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Pickup time must be in the future")
     if str(vehicle.owner_id) == str(current_user_data["user_id"]):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You cannot book your own vehicle")
+    licence_problem = check_can_rent(db, current_user_data["user_id"], end_time)
+    if licence_problem:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=licence_problem)
     if not booking_data.availability_slot_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="An availability slot is required")
 

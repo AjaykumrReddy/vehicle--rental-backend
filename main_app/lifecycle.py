@@ -34,6 +34,18 @@ def auto_cancel_at(start: datetime, end: datetime, extension_minutes: int = 0) -
 
 
 SCHEMA_UPGRADES = [
+    """CREATE TABLE IF NOT EXISTS driving_licences (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        licence_number TEXT NOT NULL,
+        expiry_date DATE NOT NULL,
+        photo_path TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        rejection_reason TEXT,
+        submitted_at TIMESTAMPTZ DEFAULT now(),
+        reviewed_at TIMESTAMPTZ,
+        reviewed_by TEXT
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_licences_status ON driving_licences (status)",
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS reminder_sent_at TIMESTAMPTZ",
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS overdue_notified_at TIMESTAMPTZ",
     """CREATE TABLE IF NOT EXISTS push_tokens (
