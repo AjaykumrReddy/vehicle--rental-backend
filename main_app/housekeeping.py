@@ -64,6 +64,24 @@ def expire_unpaid(db: Session) -> int:
     return len(stale)
 
 
+def _order_missing(error: Exception) -> bool:
+    """Cashfree has no such order, so a refund can never work (e.g. payments from before the Cashfree move)."""
+    return isinstance(error, CashfreeError) and "(404)" in str(error)
+
+
+def _park_unrefundable(db: Session, payment: Payment, reason: str) -> None:
+    """Stop retrying a refund that cannot succeed: close the booking and flag the payment for a manual look."""
+    booking = payment.booking
+    payment.status = "refund_failed"
+    payment.updated_at = _now()
+    if booking.status != "cancelled":
+        booking.status = "cancelled"
+        booking.cancelled_at = _now()
+        booking.cancellation_reason = reason
+    db.commit()
+    logger.warning(f"Housekeeping: payment {payment.id} cannot be refunded through Cashfree; marked refund_failed for manual handling")
+
+
 def expire_no_shows(db: Session) -> int:
     """Paid, confirmed, never started, and the owner did not act within the decision window: refund in full."""
     now = _now()
@@ -91,6 +109,9 @@ def expire_no_shows(db: Session) -> int:
             notify_booking_event(booking_id, "auto_refunded")
         except (CashfreeError, ValueError) as e:
             db.rollback()
+            if _order_missing(e):
+                _park_unrefundable(db, payment, "Owner did not start the trip (refund needs manual handling)")
+                continue
             log_error(logger, e, {"booking_id": str(booking.id)}, "housekeeping_no_show_refund_error")
     return done
 
@@ -115,6 +136,9 @@ def refund_late_payments(db: Session) -> int:
         except (CashfreeError, ValueError) as e:
             skipped.append(payment.id)
             db.rollback()
+            if _order_missing(e):
+                _park_unrefundable(db, payment, "Booking was cancelled before payment arrived")
+                continue
             log_error(logger, e, {"payment_id": str(payment.id)}, "housekeeping_late_payment_refund_error")
     return done
 
