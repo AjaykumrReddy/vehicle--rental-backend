@@ -34,6 +34,7 @@ def auto_cancel_at(start: datetime, end: datetime, extension_minutes: int = 0) -
 
 
 SCHEMA_UPGRADES = [
+    "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancelled_by TEXT",
     """CREATE TABLE IF NOT EXISTS owner_payout_accounts (
         user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
         method TEXT NOT NULL,

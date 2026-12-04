@@ -301,6 +301,52 @@ def extend_wait(
             "can_extend": booking.start_extension_minutes < EXTEND_STEP_MINUTES * MAX_EXTENSIONS}
 
 
+OWNER_CANCEL_WARN = 2     # cancellations in the window before the owner is warned
+OWNER_CANCEL_REVIEW = 3   # and before an admin is told
+OWNER_CANCEL_WINDOW_DAYS = 90
+
+
+@router.patch("/bookings/{booking_id}/cancel")
+def owner_cancel_booking(
+    booking_id: str,
+    reason: str = Query(..., min_length=3, max_length=300),
+    current_user_data: dict = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """The owner cannot hand the vehicle over (breakdown, emergency). The renter is refunded in full.
+    Repeated cancellations are counted and reviewed."""
+    booking = _owner_booking(db, booking_id, current_user_data["user_id"])
+    if booking.status != 'confirmed' or booking.payment_status != 'paid':
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only a paid booking that has not started can be cancelled this way")
+    payment = db.query(Payment).filter(Payment.booking_id == booking.id, Payment.status == 'paid').first()
+    if not payment:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No paid payment found for this booking")
+    try:
+        refund = PaymentService(db).process_refund(payment.id, None, f"Cancelled by owner: {reason.strip()}")
+    except (CashfreeError, ValueError) as e:
+        db.rollback()
+        log_error(logger, e, {"booking_id": str(booking.id)}, "owner_cancel_refund_error")
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail="The refund could not be processed, so the booking was not cancelled. Please try again.")
+
+    booking.cancelled_by = 'owner'
+    db.commit()
+    notify_booking_event(booking.id, "cancelled_by_owner")
+
+    owner_id = str(current_user_data["user_id"])
+    recent = db.execute(text("""
+        SELECT COUNT(*) FROM bookings b JOIN vehicles v ON v.id = b.vehicle_id
+        WHERE v.owner_id::text = :o AND b.cancelled_by = 'owner' AND b.cancelled_at > now() - make_interval(days => :d)
+    """), {"o": owner_id, "d": OWNER_CANCEL_WINDOW_DAYS}).scalar()
+    if recent == OWNER_CANCEL_WARN:
+        notify_user(owner_id, "Please avoid cancelling", "You have cancelled 2 paid bookings recently. More cancellations can lead to your listings being reviewed.", {"type": "owner_cancel_warning", "role": "owner"})
+    elif recent >= OWNER_CANCEL_REVIEW:
+        import os
+        for admin_id in [a.strip() for a in os.getenv("ADMIN_USER_IDS", "").split(",") if a.strip()]:
+            notify_user(admin_id, "Owner cancelled again", f"An owner has cancelled {recent} paid bookings in {OWNER_CANCEL_WINDOW_DAYS} days.", {"type": "owner_cancel_review"})
+    logger.info("Booking cancelled by owner", extra={"booking_id": str(booking.id), "recent_cancellations": recent})
+    return {"message": "Booking cancelled and the renter is being refunded", "refund_amount": refund["amount"], "recent_cancellations": recent}
+
+
 @router.patch("/bookings/{booking_id}/no-show")
 def mark_no_show(
     booking_id: str,

@@ -136,6 +136,8 @@ def _booking_event(db, booking_id: str, event: str) -> None:
         to_renter("Marked as no-show", f"The {car} was not collected in time. Your security deposit has been refunded.")
     elif event == "cancelled_by_renter":
         to_owner("Booking cancelled", f"{renter_first} cancelled the booking for your {car} on {_when(start)}.")
+    elif event == "cancelled_by_owner":
+        to_renter("Booking cancelled by the owner", f"The owner cancelled your {car} booking for {_when(start)}. You are being refunded in full. It can take a few days to reach you.")
     elif event == "auto_refunded":
         to_renter("Booking cancelled and refunded", f"The owner did not start your {car} trip, so you were refunded in full.")
         to_owner("Booking expired", f"{renter_first}'s booking for your {car} was cancelled because the trip was never started.")

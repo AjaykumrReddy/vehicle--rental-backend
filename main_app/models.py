@@ -99,6 +99,7 @@ class Booking(Base):
     special_instructions = Column(Text, nullable=True)
     cancellation_reason = Column(Text, nullable=True)
     cancelled_at = Column(DateTime(timezone=True), nullable=True)
+    cancelled_by = Column(Text, nullable=True)  # renter | owner | system
     confirmed_at = Column(DateTime(timezone=True), nullable=True)
 
     # Trip lifecycle
