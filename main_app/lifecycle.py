@@ -34,6 +34,31 @@ def auto_cancel_at(start: datetime, end: datetime, extension_minutes: int = 0) -
 
 
 SCHEMA_UPGRADES = [
+    """CREATE TABLE IF NOT EXISTS owner_payout_accounts (
+        user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        method TEXT NOT NULL,
+        upi_id TEXT,
+        account_holder TEXT,
+        account_number TEXT,
+        ifsc TEXT,
+        updated_at TIMESTAMPTZ DEFAULT now()
+    )""",
+    """CREATE TABLE IF NOT EXISTS payouts (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        owner_id UUID NOT NULL REFERENCES users(id),
+        amount NUMERIC(12,2) NOT NULL,
+        destination TEXT NOT NULL,
+        reference TEXT NOT NULL,
+        paid_by TEXT,
+        booking_count INTEGER NOT NULL DEFAULT 0,
+        paid_at TIMESTAMPTZ DEFAULT now()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_payouts_owner ON payouts (owner_id, paid_at DESC)",
+    """CREATE TABLE IF NOT EXISTS payout_items (
+        booking_id UUID PRIMARY KEY REFERENCES bookings(id),
+        payout_id UUID NOT NULL REFERENCES payouts(id),
+        amount NUMERIC(10,2) NOT NULL
+    )""",
     # Vehicle verification. Existing vehicles are grandfathered as approved; new ones default to draft.
     "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'approved'",
     "ALTER TABLE vehicles ALTER COLUMN verification_status SET DEFAULT 'draft'",
