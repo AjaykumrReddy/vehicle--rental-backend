@@ -1,10 +1,25 @@
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 import cv2
 import numpy as np
 import io
+import threading
 from .logging_config import get_logger, log_error
 
 logger = get_logger(__name__)
+
+MAX_SIDE = 2000                      # longest side we keep for any vehicle photo
+_gate = threading.BoundedSemaphore(2)  # a few photos at a time; the server has little memory
+
+
+def shrink_image(image_bytes: bytes, max_side: int = MAX_SIDE) -> bytes:
+    """Decode a phone photo at reduced size (JPEG draft mode never builds the full 12 MP bitmap) and re-encode it."""
+    img = Image.open(io.BytesIO(image_bytes))
+    img.draft("RGB", (max_side, max_side))
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    img.thumbnail((max_side, max_side))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=90)
+    return out.getvalue()
 
 class LicensePlateBlurrer:
     def __init__(self):
@@ -20,6 +35,10 @@ class LicensePlateBlurrer:
     
     def blur_license_plate(self, image_bytes: bytes) -> bytes:
         """Detect and blur license plates in image"""
+        with _gate:
+            return self._blur(image_bytes)
+
+    def _blur(self, image_bytes: bytes) -> bytes:
         try:
             # Convert bytes to numpy array
             nparr = np.frombuffer(image_bytes, np.uint8)
@@ -27,7 +46,10 @@ class LicensePlateBlurrer:
             
             if img is None:
                 return image_bytes
-            
+            if max(img.shape[:2]) > MAX_SIDE:
+                scale = MAX_SIDE / max(img.shape[:2])
+                img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
             # Convert to grayscale for detection
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             
@@ -77,22 +99,20 @@ class LicensePlateBlurrer:
         return plates
     
     def _detect_by_contours(self, gray_image):
-        """Fallback: Detect rectangular regions that might be plates"""
-        plates = []
-        
-        # Apply edge detection
-        edges = cv2.Canny(gray_image, 100, 200)
-        contours, _ = cv2.findContours(edges, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-        
+        """Fallback: plate-shaped rectangles from edges. Bounded: outer contours only, the few largest candidates."""
+        h_img, w_img = gray_image.shape[:2]
+        edges = cv2.dilate(cv2.Canny(gray_image, 100, 200), np.ones((3, 3), np.uint8))
+        contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        candidates = []
         for contour in contours:
             x, y, w, h = cv2.boundingRect(contour)
-            aspect_ratio = w / float(h)
-            
-            # License plates typically have aspect ratio between 2:1 and 5:1
-            if 2.0 <= aspect_ratio <= 5.0 and w > 50 and h > 15:
-                plates.append((x, y, w, h))
-        
-        return plates
+            if h == 0:
+                continue
+            # Indian plates are about 2:1 to 5:1 and not tiny compared with the photo
+            if 2.0 <= w / float(h) <= 5.0 and w >= 0.05 * w_img and w * h <= 0.1 * w_img * h_img:
+                candidates.append((w * h, (x, y, w, h)))
+        candidates.sort(reverse=True)
+        return [box for _, box in candidates[:3]]
 
 # Global instance
 plate_blurrer = LicensePlateBlurrer()

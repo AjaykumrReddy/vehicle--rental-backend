@@ -3,11 +3,12 @@
 This is a consistency check, not proof: it cannot tell a real RC from an edited one.
 It needs the tesseract binary; without it every read comes back 'unreadable' and the admin checks by eye.
 """
-import re
-from typing import Dict, List, Optional
+from __future__ import annotations
 
-import cv2
-import numpy as np
+import os
+import re
+import threading
+from typing import Dict, List, Optional
 
 from .logging_config import get_logger
 
@@ -23,6 +24,8 @@ STATE_CODES = set(
 )
 TO_LETTER = {"0": "O", "1": "I", "5": "S", "8": "B", "2": "Z", "6": "G", "4": "A", "7": "T"}
 TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "S": "5", "B": "8", "Z": "2", "G": "6", "A": "4", "T": "7"}
+OCR_MAX_SIDE = 1800
+_ocr_gate = threading.Semaphore(1)  # tesseract is memory hungry: one image at a time
 WHITELIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 BH_RE = re.compile(r"\d{2}BH\d{4}[A-Z]{1,2}")
 
@@ -110,8 +113,10 @@ def compare(typed: str, candidates: List[str]) -> Dict:
     return {"status": "mismatch", "read": candidates[:3]}
 
 
-def _plate_crops(img: np.ndarray, limit: int = 6) -> List[np.ndarray]:
+def _plate_crops(img, limit: int = 6) -> list:
     """Rectangles shaped like a plate, found from edges. Plates are small in a whole-vehicle photo."""
+    import cv2
+    import numpy as np
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(cv2.bilateralFilter(gray, 9, 75, 75), 50, 200)
     edges = cv2.dilate(edges, np.ones((3, 3), np.uint8))
@@ -130,7 +135,8 @@ def _plate_crops(img: np.ndarray, limit: int = 6) -> List[np.ndarray]:
     return [img[max(y - pad, 0):y + bh + pad, max(x - pad, 0):x + bw + pad] for _, x, y, bw, bh in boxes[:limit]]
 
 
-def _variants(gray: np.ndarray) -> List[np.ndarray]:
+def _variants(gray) -> list:
+    import cv2
     h, w = gray.shape
     if w < 900:
         scale = 900 / w
@@ -140,7 +146,7 @@ def _variants(gray: np.ndarray) -> List[np.ndarray]:
     return [clahe, otsu, cv2.bitwise_not(otsu)]
 
 
-def _ocr(image: np.ndarray, psm: int, whitelist: bool) -> str:
+def _ocr(image, psm: int, whitelist: bool) -> str:
     config = f"--psm {psm}" + (f" -c tessedit_char_whitelist={WHITELIST}" if whitelist else "")
     try:
         return pytesseract.image_to_string(image, config=config, timeout=10)
@@ -150,8 +156,8 @@ def _ocr(image: np.ndarray, psm: int, whitelist: bool) -> str:
 
 
 def ocr_available() -> bool:
-    if pytesseract is None:
-        return False
+    if pytesseract is None or os.getenv("PLATE_OCR_ENABLED", "true").lower() == "false":
+        return False  # switch it off with PLATE_OCR_ENABLED=false if the server runs short of memory
     try:
         pytesseract.get_tesseract_version()
         return True
@@ -163,9 +169,19 @@ def read_plates(image_bytes: bytes, document: bool = False) -> List[str]:
     """Candidate plates in an image. document=True is for the RC, where the number is printed text on a page."""
     if not ocr_available():
         return []
+    with _ocr_gate:
+        return _read_plates(image_bytes, document)
+
+
+def _read_plates(image_bytes: bytes, document: bool) -> List[str]:
+    import cv2
+    import numpy as np
     img = cv2.imdecode(np.frombuffer(image_bytes, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
         return []
+    if max(img.shape[:2]) > OCR_MAX_SIDE:
+        scale = OCR_MAX_SIDE / max(img.shape[:2])
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     texts: List[str] = []
     if document:
         for variant in _variants(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))[:2]:

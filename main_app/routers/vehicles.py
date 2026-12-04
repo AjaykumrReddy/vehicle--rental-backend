@@ -496,15 +496,15 @@ def upload_vehicle_photos(
             )
         
         # Generate unique filename
-        file_extension = file.filename.split(".")[-1]
+        file_extension = "jpg"
         unique_filename = f"vehicles/{vehicle_id}/{uuid.uuid4()}.{file_extension}"
         
         # Upload to Supabase Storage
         try:
-            file_content = file.file.read()
+            file_content = shrink_image(file.file.read())
             
             # Blur license plates before upload
-            from ..image_processing import plate_blurrer
+            from ..image_processing import plate_blurrer, shrink_image
             blurred_content = plate_blurrer.blur_license_plate(file_content)
             
             # Upload blurred version (public)
@@ -512,7 +512,7 @@ def upload_vehicle_photos(
             supabase.storage.from_(PUBLIC_PHOTO_BUCKET).upload(
                 blurred_filename, 
                 blurred_content,
-                {"content-type": file.content_type}
+                {"content-type": "image/jpeg"}
             )
             blurred_url = supabase.storage.from_(PUBLIC_PHOTO_BUCKET).get_public_url(blurred_filename)
             
@@ -521,7 +521,7 @@ def upload_vehicle_photos(
             supabase.storage.from_(PRIVATE_PHOTO_BUCKET).upload(
                 original_path,
                 file_content,
-                {"content-type": file.content_type}
+                {"content-type": "image/jpeg"}
             )
             
             # Save to database
