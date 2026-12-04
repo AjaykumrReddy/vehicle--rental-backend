@@ -26,7 +26,7 @@ async def lifespan(_app):
 
 app = FastAPI(
     lifespan=lifespan,
-    title="Redi Rental API",
+    title="Vaahi API",
     description="Vehicle rental platform API",
     version="1.0.0"
 )
@@ -59,7 +59,7 @@ app.include_router(error_audit.router)
 
 @app.get("/")
 def root():
-    return {"message": "Redi Rental API", "version": "1.0.1"}
+    return {"message": "Vaahi API", "version": "1.0.1"}
 
 @app.post("/internal/housekeeping")
 def housekeeping_endpoint(x_cron_secret: str = Header(default="")):

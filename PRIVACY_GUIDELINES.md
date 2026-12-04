@@ -1,4 +1,4 @@
-# Privacy & Security Guidelines - RediRental
+# Privacy & Security Guidelines - Vaahi
 
 ## License Plate Protection
 

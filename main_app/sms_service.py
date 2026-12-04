@@ -18,7 +18,7 @@ class SMSService:
     
     def send_otp(self, phone_number: str, otp_code: str) -> bool:
         """Send OTP via SMS"""
-        message = f"Your RediRental verification code is: {otp_code}. Valid for 5 minutes."
+        message = f"Your Vaahi verification code is: {otp_code}. Valid for 5 minutes."
         
         try:
             if self.client:
