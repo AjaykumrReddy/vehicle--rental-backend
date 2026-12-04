@@ -193,6 +193,9 @@ def create_booking(
         db.add(booking)
         db.commit()
         db.refresh(booking)
+        # An owner who rents a vehicle becomes both renter and owner
+        db.execute(text("UPDATE users SET user_type = 'both' WHERE id::text = :u AND user_type = 'owner'"), {"u": str(current_user_data["user_id"])})
+        db.commit()
         
         logger.info(f"Booking created successfully", extra={
             "booking_id": str(booking.id),

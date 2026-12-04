@@ -53,6 +53,9 @@ def register_vehicle(vehicle: Vehicle, owner_id: str, current_user_data: dict = 
         )
         db.add(db_vehicle)
         db.commit()
+        # A renter who lists a vehicle becomes both renter and owner
+        db.execute(text("UPDATE users SET user_type = 'both' WHERE id::text = :u AND user_type = 'rider'"), {"u": str(current_user_data["user_id"])})
+        db.commit()
         db.refresh(db_vehicle)
         
         log_database_operation(logger, "INSERT", "vehicles", owner_id, str(db_vehicle.id))
