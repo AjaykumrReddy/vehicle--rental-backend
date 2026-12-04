@@ -188,6 +188,8 @@ class VehicleResponse(BaseModel):
     license_plate: str
     year: int
     created_at: datetime
+    verification_status: str = 'approved'
+    rejection_reason: Optional[str] = None
     photos: List[VehiclePhoto] = []
     
     class Config:

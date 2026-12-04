@@ -396,7 +396,7 @@ def get_owner_vehicles(
     vehicles_sql = """
         SELECT 
             v.id, v.brand, v.model, v.vehicle_type, v.color, v.year, 
-            v.license_plate, v.available, v.created_at,
+            v.license_plate, v.available, v.created_at, v.verification_status,
             COUNT(b.id) as total_bookings,
             COUNT(CASE WHEN b.status = 'pending' THEN 1 END) as pending_bookings,
             COUNT(CASE WHEN b.status IN ('confirmed', 'active') THEN 1 END) as active_bookings,
@@ -420,6 +420,7 @@ def get_owner_vehicles(
                 "year": vehicle.year,
                 "license_plate": vehicle.license_plate,
                 "available": vehicle.available,
+                "verification_status": vehicle.verification_status,
                 "stats": {
                     "total_bookings": vehicle.total_bookings,
                     "pending_bookings": vehicle.pending_bookings,

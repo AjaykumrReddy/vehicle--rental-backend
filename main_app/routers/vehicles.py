@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File, Form
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -7,6 +7,7 @@ from geoalchemy2.functions import ST_X, ST_Y
 from uuid import UUID
 from typing import List
 from datetime import datetime, timedelta, timezone
+import re
 import uuid
 from supabase import create_client, Client
 import os
@@ -30,8 +31,10 @@ router = APIRouter(prefix="/vehicles", tags=["vehicles"])
 logger = get_logger("vehicles")
 
 @router.post("/register")
-def register_vehicle(vehicle: Vehicle, owner_id: str, db: Session = Depends(get_db)):
+def register_vehicle(vehicle: Vehicle, owner_id: str, current_user_data: dict = Depends(get_current_user), db: Session = Depends(get_db)):
     """Register a new vehicle with user-friendly error messages"""
+    if str(current_user_data["user_id"]) != str(owner_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only register vehicles for your own account")
     log_api_request(logger, "POST", "/vehicles/register", owner_id)
     
     try:
@@ -44,8 +47,9 @@ def register_vehicle(vehicle: Vehicle, owner_id: str, db: Session = Depends(get_
             available=vehicle.available,
             vehicle_type=vehicle.vehicle_type,
             color=vehicle.color,
-            license_plate=vehicle.license_plate.upper(),
-            year=vehicle.year
+            license_plate=re.sub(r"[^A-Z0-9]", "", vehicle.license_plate.upper()),
+            year=vehicle.year,
+            verification_status="draft"
         )
         db.add(db_vehicle)
         db.commit()
@@ -149,6 +153,8 @@ def search_available_vehicles(
             JOIN vehicle_availability_slots vas ON vas.vehicle_id = v.id
             WHERE ST_DWithin(v.location::geography, ST_GeogFromText(:point), :radius)
             AND v.available = true
+            AND v.verification_status = 'approved'
+            AND (v.insurance_expiry IS NULL OR v.insurance_expiry >= CURRENT_DATE)
             AND v.deleted_at IS NULL
             AND vas.is_active = true
             AND vas.start_datetime <= :start_time
@@ -256,6 +262,8 @@ def search_vehicle_availability(
             JOIN users u ON v.owner_id = u.id
             WHERE ST_DWithin(v.location::geography, ST_GeogFromText(:point), :radius)
             AND v.available = true
+            AND v.verification_status = 'approved'
+            AND (v.insurance_expiry IS NULL OR v.insurance_expiry >= CURRENT_DATE)
             AND v.deleted_at IS NULL
             ORDER BY distance_meters
             LIMIT 100
@@ -357,6 +365,8 @@ def get_nearby_vehicles(
             JOIN users u ON v.owner_id = u.id
             WHERE ST_DWithin(v.location::geography, ST_GeogFromText(:point), :radius)
             AND v.available = true
+            AND v.verification_status = 'approved'
+            AND (v.insurance_expiry IS NULL OR v.insurance_expiry >= CURRENT_DATE)
             AND v.deleted_at IS NULL
             AND v.owner_id != :user_id
             AND EXISTS (
@@ -450,6 +460,7 @@ def get_vehicle_details(vehicle_id: str, db: Session = Depends(get_db)):
 def upload_vehicle_photos(
     vehicle_id: str,
     files: List[UploadFile] = File(...),
+    plate_flags: str = Form(""),
     current_user_data: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -474,6 +485,7 @@ def upload_vehicle_photos(
         )
     
     uploaded_photos = []
+    flags = [f.strip() == "1" for f in plate_flags.split(",")] if plate_flags else []
     
     for i, file in enumerate(files):
         # Validate file type
@@ -517,7 +529,8 @@ def upload_vehicle_photos(
                 vehicle_id=uuid_obj,
                 photo_url=blurred_url,
                 original_photo_url=original_path,
-                is_primary=(i == 0)
+                is_primary=(i == 0),
+                shows_plate=(flags[i] if i < len(flags) else False)
             )
             db.add(db_photo)
             uploaded_photos.append({"url": blurred_url, "is_primary": (i == 0)})

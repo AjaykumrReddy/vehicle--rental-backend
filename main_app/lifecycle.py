@@ -34,6 +34,17 @@ def auto_cancel_at(start: datetime, end: datetime, extension_minutes: int = 0) -
 
 
 SCHEMA_UPGRADES = [
+    # Vehicle verification. Existing vehicles are grandfathered as approved; new ones default to draft.
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'approved'",
+    "ALTER TABLE vehicles ALTER COLUMN verification_status SET DEFAULT 'draft'",
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS rejection_reason TEXT",
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS rc_path TEXT",
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS insurance_path TEXT",
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS insurance_expiry DATE",
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS ocr_result JSONB",
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS verification_submitted_at TIMESTAMPTZ",
+    "ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS verification_reviewed_at TIMESTAMPTZ",
+    "ALTER TABLE vehicle_photos ADD COLUMN IF NOT EXISTS shows_plate BOOLEAN NOT NULL DEFAULT false",
     """CREATE TABLE IF NOT EXISTS driving_licences (
         user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
         licence_number TEXT NOT NULL,

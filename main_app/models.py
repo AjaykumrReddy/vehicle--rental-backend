@@ -36,6 +36,9 @@ class VehicleModel(Base):
     vehicle_type = Column(Text, nullable=False)
     color = Column(Text, nullable=False)
     license_plate = Column(Text, unique=True, nullable=False)
+    verification_status = Column(Text, nullable=False, server_default=text("'draft'"))
+    rejection_reason = Column(Text, nullable=True)
+    insurance_expiry = Column(Date, nullable=True)
     year = Column(Integer, nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=text('now()'))
     updated_at = Column(DateTime(timezone=True), server_default=text('now()'))
@@ -48,6 +51,7 @@ class VehiclePhoto(Base):
     photo_url = Column(Text, nullable=False)  # Blurred version (public)
     original_photo_url = Column(Text, nullable=False)  # Original version (restricted)
     is_primary = Column(Boolean, server_default=text('false'))
+    shows_plate = Column(Boolean, nullable=False, server_default=text('false'))
     created_at = Column(DateTime(timezone=True), server_default=text('now()'))
     vehicle = relationship('VehicleModel', backref='photo_list')
 

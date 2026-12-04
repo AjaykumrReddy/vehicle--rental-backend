@@ -76,7 +76,9 @@ def create_booking(
     vehicle = db.query(VehicleModel).filter(
         VehicleModel.id == vehicle_uuid,
         VehicleModel.available == True,
-        VehicleModel.deleted_at.is_(None)
+        VehicleModel.deleted_at.is_(None),
+        VehicleModel.verification_status == 'approved',
+        (VehicleModel.insurance_expiry.is_(None)) | (VehicleModel.insurance_expiry >= datetime.now(timezone.utc).date())
     ).first()
     
     if not vehicle:

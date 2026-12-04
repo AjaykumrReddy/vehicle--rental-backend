@@ -68,13 +68,13 @@ def _ensure_bucket() -> None:
     _bucket_ready = True
 
 
-def _clean_image(data: bytes) -> bytes:
+def _clean_image(data: bytes, max_side: int = 1600) -> bytes:
     """Re-encode as JPEG (drops EXIF/GPS) and cap the size."""
     try:
         img = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
     except Exception:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That file is not a readable photo.")
-    img.thumbnail((1600, 1600))
+    img.thumbnail((max_side, max_side))
     out = io.BytesIO()
     img.save(out, format="JPEG", quality=85)
     return out.getvalue()

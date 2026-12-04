@@ -16,3 +16,5 @@ Pillow==13.0.0
 numpy==2.5.5
 supabase==2.34.1
 PyJWT==2.15.1
+
+pytesseract==0.3.13

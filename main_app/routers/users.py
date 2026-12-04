@@ -257,6 +257,8 @@ def get_user_vehicles(current_user: User = Depends(get_current_user_from_db), db
             "license_plate": vehicle.license_plate,
             "year": vehicle.year,
             "created_at": vehicle.created_at,
+            "verification_status": vehicle.verification_status,
+            "rejection_reason": vehicle.rejection_reason if vehicle.verification_status == "rejected" else None,
             "photos": vehicle.photo_list
         })
     
