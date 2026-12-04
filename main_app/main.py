@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from .routers import users, vehicles, bookings, owner
-from .routers import owner_additional, messaging, websocket, error_audit, reviews, notifications, licence, vehicle_verification, payouts
+from .routers import owner_additional, messaging, websocket, error_audit, reviews, notifications, licence, vehicle_verification, payouts, support, account, legal
 from .payment import router as payment_router
 from .logging_config import setup_logging
 from .middleware import LoggingMiddleware
@@ -54,6 +54,9 @@ app.include_router(notifications.router)
 app.include_router(licence.router)
 app.include_router(vehicle_verification.router)
 app.include_router(payouts.router)
+app.include_router(support.router)
+app.include_router(account.router)
+app.include_router(legal.router)
 app.include_router(owner_additional.router)
 app.include_router(messaging.router)
 app.include_router(websocket.router)

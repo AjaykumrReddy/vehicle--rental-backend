@@ -1,5 +1,5 @@
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query, HTTPException, status
-from typing import Dict, List
+from typing import Dict, List, Optional
 import json
 import asyncio
 from uuid import UUID
@@ -18,8 +18,9 @@ class ConnectionManager:
         self.typing_status: Dict[str, Dict[str, bool]] = {}
         self.connection_heartbeat: Dict[str, datetime] = {}
 
-    async def connect(self, websocket: WebSocket, user_id: str):
-        await websocket.accept()
+    async def connect(self, websocket: WebSocket, user_id: str, already_accepted: bool = False):
+        if not already_accepted:
+            await websocket.accept()
         connection_id = f"{user_id}_{datetime.now().timestamp()}"
         
         self.active_connections[connection_id] = websocket
@@ -97,7 +98,7 @@ def verify_websocket_token(token: str) -> dict:
         return payload
     except jwt.ExpiredSignatureError:
         raise Exception("Token expired")
-    except jwt.JWTError:
+    except jwt.InvalidTokenError:
         raise Exception("Invalid token")
     except Exception as e:
         raise Exception(str(e))
@@ -105,20 +106,30 @@ def verify_websocket_token(token: str) -> dict:
 @router.websocket("/ws/chat")
 async def websocket_endpoint(
     websocket: WebSocket, 
-    token: str = Query(...)
+    token: Optional[str] = Query(None)
 ):
     """WebSocket endpoint for real-time messaging"""
     connection_id = None
     try:
-        # Verify token before accepting connection
+        # The token comes in the first message, not the address (addresses end up in logs).
+        # The old ?token= form still works for app versions that have not updated.
+        pre_accepted = False
+        if not token:
+            await websocket.accept()
+            pre_accepted = True
+            try:
+                first = json.loads(await asyncio.wait_for(websocket.receive_text(), timeout=10))
+                token = first.get("token") if first.get("type") == "auth" else None
+            except Exception:
+                token = None
         try:
-            payload = verify_websocket_token(token)
+            payload = verify_websocket_token(token or "")
             user_id = payload["sub"]
         except Exception as e:
-            await websocket.close(code=4001, reason=str(e))
+            await websocket.close(code=4001, reason="Invalid token")
             return
         
-        connection_id = await manager.connect(websocket, user_id)
+        connection_id = await manager.connect(websocket, user_id, already_accepted=pre_accepted)
         
         await websocket.send_text(json.dumps({
             "type": "connected",

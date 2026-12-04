@@ -34,6 +34,28 @@ def auto_cancel_at(start: datetime, end: datetime, extension_minutes: int = 0) -
 
 
 SCHEMA_UPGRADES = [
+    """CREATE TABLE IF NOT EXISTS reports (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        reporter_id UUID NOT NULL REFERENCES users(id),
+        booking_id UUID REFERENCES bookings(id),
+        category TEXT NOT NULL,
+        message TEXT NOT NULL,
+        photo_paths JSONB NOT NULL DEFAULT '[]',
+        status TEXT NOT NULL DEFAULT 'open',
+        admin_note TEXT,
+        created_at TIMESTAMPTZ DEFAULT now(),
+        resolved_at TIMESTAMPTZ
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_reports_status ON reports (status, created_at)",
+    """CREATE TABLE IF NOT EXISTS condition_photos (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        booking_id UUID NOT NULL REFERENCES bookings(id),
+        uploader_id UUID NOT NULL REFERENCES users(id),
+        stage TEXT NOT NULL,
+        path TEXT NOT NULL,
+        created_at TIMESTAMPTZ DEFAULT now()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_condition_photos_booking ON condition_photos (booking_id)",
     "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS cancelled_by TEXT",
     """CREATE TABLE IF NOT EXISTS owner_payout_accounts (
         user_id UUID PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,

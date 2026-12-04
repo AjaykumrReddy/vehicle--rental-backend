@@ -1,4 +1,6 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+import hmac
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from .. import ratelimit
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from datetime import datetime, timedelta, timezone
@@ -67,8 +69,15 @@ def register_user(user_data: UserRegister, db: Session = Depends(get_db)):
         )
 
 @router.post("/send-otp", response_model=OTPResponse)
-def send_otp(otp_data: SendOTP, db: Session = Depends(get_db)):
+def send_otp(otp_data: SendOTP, request: Request, db: Session = Depends(get_db)):
     """Send OTP to phone number"""
+    # SMS costs money and codes are guessable by repetition, so cap requests per phone and per address
+    phone_key = f"otp-send:{otp_data.phone_number}"
+    if ratelimit.count(phone_key, 30) > 0:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Wait 30 seconds before asking for another code.")
+    ratelimit.limit(f"otp-send-hour:{otp_data.phone_number}", 5, 3600, "Too many codes requested. Try again in an hour.")
+    ratelimit.limit(f"otp-send-ip:{request.client.host if request.client else 'unknown'}", 20, 3600, "Too many requests from this device. Try again later.")
+    ratelimit.record(phone_key)
     logger.info(f"OTP request", extra={"phone_number": otp_data.phone_number})
     
     try:
@@ -124,6 +133,9 @@ def send_otp(otp_data: SendOTP, db: Session = Depends(get_db)):
 @router.post("/verify-otp", response_model=Token)
 def verify_otp(otp_data: VerifyOTP, db: Session = Depends(get_db)):
     """Verify OTP and return long-lived JWT token"""
+    fail_key = f"otp-fail:{otp_data.phone_number}"
+    if ratelimit.count(fail_key, 900) >= 5:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many wrong codes. Request a new code in 15 minutes.")
     logger.info(f"OTP verification attempt", extra={"phone_number": otp_data.phone_number})
     
     try:
@@ -150,8 +162,13 @@ def verify_otp(otp_data: VerifyOTP, db: Session = Depends(get_db)):
                 detail="OTP has expired. Please request a new one"
             )
         
-        if user.otp_code != otp_data.otp_code:
-            logger.warning(f"OTP verification failed - invalid OTP", extra={"phone_number": otp_data.phone_number, "user_id": str(user.id), "provided_otp": otp_data.otp_code})
+        if not hmac.compare_digest(str(user.otp_code), str(otp_data.otp_code)):
+            ratelimit.record(fail_key)
+            if ratelimit.count(fail_key, 900) >= 5:
+                user.otp_code = None  # the code is burned after five wrong tries
+                user.otp_expires_at = None
+                db.commit()
+            logger.warning(f"OTP verification failed - invalid OTP", extra={"phone_number": otp_data.phone_number, "user_id": str(user.id)})
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid OTP"
@@ -166,6 +183,7 @@ def verify_otp(otp_data: VerifyOTP, db: Session = Depends(get_db)):
         user.otp_code = None
         user.otp_expires_at = None
         db.commit()
+        ratelimit.clear(fail_key)
         
         access_token = create_access_token(
             data={"sub": str(user.id), "phone": user.phone_number}

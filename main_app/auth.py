@@ -1,7 +1,8 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import jwt
-import random
+import secrets
+import time
 from fastapi import HTTPException, status, Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
@@ -19,7 +20,7 @@ ACCESS_TOKEN_EXPIRE_DAYS = int(os.getenv("ACCESS_TOKEN_EXPIRE_DAYS", "365"))  # 
 
 def generate_otp() -> str:
     """Generate 6-digit OTP"""
-    return str(random.randint(100000, 999999))
+    return str(100000 + secrets.randbelow(900000))
 
 def is_otp_valid(otp_expires_at: datetime) -> bool:
     """Check if OTP is still valid"""
@@ -69,7 +70,7 @@ def verify_token(token: str) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Token has expired"
         )
-    except jwt.JWTError as e:
+    except jwt.InvalidTokenError as e:
         logger.warning(f"Invalid token verification attempt", extra={
             "token_prefix": token[:20] + "..." if len(token) > 20 else token,
             "error_type": "invalid_token",
@@ -79,6 +80,31 @@ def verify_token(token: str) -> dict:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token"
         )
+
+_active_cache = {}  # user_id -> (checked_at, is_active); tokens last a year, so deleted or blocked accounts must stop working
+_ACTIVE_TTL = 60
+
+
+def forget_user(user_id: str) -> None:
+    _active_cache.pop(str(user_id), None)
+
+
+def _user_is_active(user_id: str) -> bool:
+    hit = _active_cache.get(user_id)
+    if hit and time.monotonic() - hit[0] < _ACTIVE_TTL:
+        return hit[1]
+    try:
+        from sqlalchemy import text
+        from .db import SessionLocal
+        with SessionLocal() as db:
+            row = db.execute(text("SELECT is_active, deleted_at FROM users WHERE id::text = :u"), {"u": user_id}).first()
+        active = bool(row and row[0] and row[1] is None)
+    except Exception as e:  # never lock everyone out because of a database hiccup
+        logger.warning(f"Could not check account status: {e}")
+        return True
+    _active_cache[user_id] = (time.monotonic(), active)
+    return active
+
 
 def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
     """Get current authenticated user from JWT token"""
@@ -90,6 +116,8 @@ def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(securit
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token payload"
         )
+    if not _user_is_active(str(user_id)):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Account is not active")
     
     return {"user_id": user_id, "phone": payload.get("phone")}
 
@@ -103,7 +131,7 @@ def get_optional_current_user(credentials: Optional[HTTPAuthorizationCredentials
         user_id = payload.get("sub")
         if user_id:
             return {"user_id": user_id, "phone": payload.get("phone")}
-    except jwt.JWTError:
+    except jwt.InvalidTokenError:
         pass
     
     return None
